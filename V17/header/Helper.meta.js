@@ -1,8 +1,8 @@
 // ==UserScript==
-// @name         TMN TDS Auto v17.69
+// @name         TMN TDS Auto v17.73
 // @namespace    http://tampermonkey.net/
-// @version      17.69
-// @description  v17.69 — Staff mail/script-check alerts now watch Stipe, Snail and Geff (SQL removed)
+// @version      17.73
+// @description  v17.73 — Add missing Amsterdam mapping for car-transport (confirmed full 7-city list)
 // @author       You
 // @match        *://www.tmn2010.net/login.aspx*
 // @match        *://www.tmn2010.net/authenticated/*

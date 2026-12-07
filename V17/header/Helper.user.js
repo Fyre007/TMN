@@ -1,8 +1,8 @@
 // ==UserScript==
-// @name         TMN TDS Auto v17.69
+// @name         TMN TDS Auto v17.73
 // @namespace    http://tampermonkey.net/
-// @version      17.69
-// @description  v17.69 — Staff mail/script-check alerts now watch Stipe, Snail and Geff (SQL removed)
+// @version      17.73
+// @description  v17.73 — Add missing Amsterdam mapping for car-transport (confirmed full 7-city list)
 // @author       You
 // @match        *://www.tmn2010.net/login.aspx*
 // @match        *://www.tmn2010.net/authenticated/*
@@ -22,6 +22,113 @@
 // ==/UserScript==
 
 /*
+TMN TDS Auto v17.73 — changelog
+
+FIX IN v17.73:
+- CAR_TRANSPORT_CITY_IDS was missing a mapping for option value "3" -
+  confirmed via the actual garage page HTML to be Amsterdam. Added
+  'amsterdam': '3'. The full 7-city ddlCities list is now covered: Paris,
+  Las Vegas, Amsterdam, Sydney, London, New York, Toronto. Previously, any
+  day Amsterdam was the hot city, car transport silently skipped (logged a
+  warning, flew back without moving cars) - this was the second,
+  previously-unconfirmed contributor to car-transport's "hit and miss"
+  behaviour flagged in v17.72's changelog, now resolved.
+
+FIX IN v17.72:
+- Car-transport-to-hot-city and OC/DTM Classifieds auto-add were both
+  reported as "hit and miss". Root cause: a navigation race shared by
+  every feature that navigates toward a target page before acting
+  (bunker, scrapyard, OC/DTM add, car-transport, travel-back). safeNavigate()
+  never navigates immediately - it schedules the real window.location.href
+  change 1.1-1.9s later. Each of these features calls safeNavigate() again
+  on every mainLoop tick for as long as it isn't on the target page yet (by
+  design, so it keeps retrying while the page loads) - but mainLoop itself
+  re-ticks every 1.8-3.2s, a window that overlaps that 1.1-1.9s delay. When
+  the timing lined up unluckily, mainLoop called safeNavigate() again
+  BEFORE the first scheduled navigation had fired, stacking a second,
+  competing window.location.href assignment - the browser aborted/
+  restarted the in-flight navigation for the newer one, and if that kept
+  happening the page could fail to ever finish loading within a feature's
+  90s watchdog window at all. Usually the first navigation won the race
+  (hence "hit" most of the time), but not always (hence "miss").
+  Fix: safeNavigate() now tracks when its own previously-scheduled
+  navigation is due to fire, and ignores a repeat call while one is still
+  pending instead of stacking a second one. This is a single shared-helper
+  fix, so it protects every feature that calls safeNavigate(), not just the
+  two reported.
+- Possible second contributor to car-transport specifically (unconfirmed -
+  flagged for you to check): CAR_TRANSPORT_CITY_IDS hardcodes a
+  city-name -> garage dropdown option-value map for 6 cities (Paris, Las
+  Vegas, Sydney, London, New York, Toronto). Option value "3" has never
+  been seen/mapped - if TMN's hot city rotation includes a 7th city that
+  lands on that value, car transport silently skips (logs a warning,
+  flies back without moving cars) every time that city comes up hot,
+  which would also look like intermittent "hit and miss" over time. If
+  you can grab the garage page's <select id="ctl00_main_ddlCities"> HTML
+  (View Source or DevTools) showing all its <option> values and city
+  names, send it over and I'll fill in the missing mapping.
+
+FIX IN v17.71:
+- Multiple DTM invitations were only ever deleted one at a time ("only 1").
+  Root cause: scheduleMailDeletion() for a DTM invite was only called at the
+  very end of handleNewDTMInvite(), i.e. only for the single invite that got
+  accepted. Every other DTM invite hit an earlier skip - the 2-hour "already
+  accepted a DTM" cooldown, "already processing", the 15-minute age check, or
+  the whitelist - and was never queued. The v17.64 sweep only picked those up
+  as extras when the accepted invite's 5-minute timer fired, and only if they
+  were already 5+ minutes old at that moment. An invite that arrives after you
+  accepted (the usual case - it's then blocked by the 2-hour cooldown) is
+  younger than that, so it was left in the inbox, and once the accepted
+  invite's mail was gone nothing was left to trigger another cleanup.
+  Fix: every DTM invitation row is now queued for deletion 5 minutes after it
+  is first seen, whatever the dedup outcome, while Auto DTM is on. They share
+  the existing queue and sweep, so ones that are already 5+ minutes old still
+  go in a single Delete, and any younger ones get their own turn a little
+  later - nothing is left behind. A mail already in the queue is not
+  re-queued on later scans, so the timer isn't pushed back. (With Auto DTM
+  off, invites are still left alone so you can accept them yourself.)
+  Side effect: the first scan after updating will also queue any old DTM
+  invites already sitting in the inbox, and clear them in one go.
+  OC invites are unchanged (still just the accepted one).
+
+MERGED IN v17.71:
+- Pickpocket crime: "Pick a player's pockets" (ctl00_main_btnCrime6) is a
+  sixth tickable crime, with a "Pickpocket victim name" box in Settings >
+  Crime Options. The script types that name into ctl00_main_tbPickPocket and
+  then clicks the button. Empty name = pickpocket is skipped (it never clicks
+  with a blank name, and if it's the only crime ticked it just waits one
+  interval instead of reloading). Name box missing = up to 3 reloads then skip
+  that cycle. With nothing ticked, the "pick any crime" fallback still uses
+  only crimes 1-5.
+- "Picked your pockets" mail deletion, on the same 5-minute rule/queue/sweep
+  as the invite mails, with a Settings switch (default ON; while on, the
+  mailbox is scanned every 60s even if no other mail feature is enabled).
+- DTM notification mail deletion (v17.69.2) is included.
+
+--- v17.69.2 changelog below ---
+
+TMN TDS Auto v17.69.2 — changelog
+
+NEW IN v17.69.2:
+- Auto-delete "DTM notification" mails (for example "<name> has kicked you
+  from his DTM. Any money already put in is lost."). Any inbox row containing
+  "DTM notification" is queued for deletion 5 minutes after the script first
+  sees it - the same 5-minute rule and the same queue as the DTM and OC invite
+  mails. When it comes due, every other "DTM notification" mail that is at
+  least 5 minutes old goes in the same Delete (the same sweep DTM invites use;
+  a fresher one is left for its own turn). A mail already in the queue is not
+  re-queued on later scans, so the timer isn't pushed back.
+- Like the invite mails it has no switch of its own: it runs whenever the
+  mailbox scan runs (Auto OC, Auto DTM, Auto Travel, Auto Extend Bunker, or a
+  Telegram mail alert is on). The mail gates were not widened.
+- DTM invites, the DTM completion mail (still 40 min), and OC invites behave
+  exactly as before. The status text for deletions now says "mail" instead of
+  "invite mail".
+- Built on the uploaded v17.69.1 (identical to v17.69). It does not include
+  the separate v17.70 pickpocket build.
+
+--- v17.69 changelog below ---
+
 TMN TDS Auto v17.69 — changelog
 
 CHANGED IN v17.69:
@@ -1514,7 +1621,7 @@ No changes intended to bypass site detection or restrictions; reliability/load c
         document.body.appendChild(loginOverlay);
       }
       console.log("[TMN AutoLogin]", message);
-      loginOverlay.textContent = `TMN TDS AutoLogin v17.69\n${message}`;
+      loginOverlay.textContent = `TMN TDS AutoLogin v17.73\n${message}`;
     }
 
     function clearTimers() {
@@ -1783,6 +1890,8 @@ if (currentPath.includes("/authenticated/")) {
   // ---------------------------
   const config = {
     crimeInterval: GM_getValue('crimeInterval', 125),
+    // v17.71 - victim name typed into the pickpocket crime's name box
+    pickpocketName: GM_getValue('pickpocketName', ''),
     gtaInterval: GM_getValue('gtaInterval', 245),
     // v17.58 - was 3s in earlier versions, briefly "fixed" to 120s in
     // v17.57 on the (wrong) assumption it should match crime/GTA/booze's
@@ -2088,6 +2197,8 @@ if (currentPath.includes("/authenticated/")) {
     // the OC page is empty. ocItemBuyInvite remembers which invite we already
     // tried for, so there is at most ONE purchase attempt per invite.
     autoBuyOCItem: GM_getValue('autoBuyOCItem', false),
+    // v17.71 - delete "picked your pockets" mails on the same 5-minute rule as invite mails
+    autoDeletePickpocketMail: GM_getValue('autoDeletePickpocketMail', true),
     ocItemBuyInvite: GM_getValue('ocItemBuyInvite', ''),
     ocItemBuyKind: GM_getValue('ocItemBuyKind', ''),
     ocItemBuyStage: GM_getValue('ocItemBuyStage', ''),
@@ -2170,6 +2281,7 @@ if (currentPath.includes("/authenticated/")) {
     GM_setValue('autoAddDTM', state.autoAddDTM);
     GM_setValue('dtmAddedThisCycle', state.dtmAddedThisCycle);
     GM_setValue('autoBuyOCItem', state.autoBuyOCItem);
+    GM_setValue('autoDeletePickpocketMail', state.autoDeletePickpocketMail);
     GM_setValue('ocItemBuyInvite', state.ocItemBuyInvite);
     GM_setValue('ocItemBuyKind', state.ocItemBuyKind);
     GM_setValue('ocItemBuyStage', state.ocItemBuyStage);
@@ -2360,7 +2472,7 @@ if (currentPath.includes("/authenticated/")) {
         'autoCrime', 'autoGTA', 'autoJail', 'autoBooze', 'lastCrime', 'lastGTA', 'lastJail', 'lastBooze',
         'selectedCrimes', 'selectedGTAs', 'playerName', 'inJail', 'crimeCollapsed', 'gtaCollapsed',
         'boozeCollapsed', 'panelMinimized', 'lastJailCheck', 'currentAction', 'needsRefresh', 'pendingAction',
-        'autoOC', 'autoDTM', 'autoAddOC', 'ocReadyForAddAt', 'ocAddedThisCycle', 'ocAdsCheckInProgress', 'autoAddDTM', 'dtmAddedThisCycle', 'autoBuyOCItem', 'ocItemBuyInvite', 'ocItemBuyKind', 'ocItemBuyStage', 'ocItemBuyStageAt', 'ocItemBuyStartedAt',
+        'autoOC', 'autoDTM', 'autoAddOC', 'ocReadyForAddAt', 'ocAddedThisCycle', 'ocAdsCheckInProgress', 'autoAddDTM', 'dtmAddedThisCycle', 'autoBuyOCItem', 'autoDeletePickpocketMail', 'ocItemBuyInvite', 'ocItemBuyKind', 'ocItemBuyStage', 'ocItemBuyStageAt', 'ocItemBuyStartedAt',
         'lastStaffScriptMailId', 'lastScriptTestMailId', 'lastNotifiedMailId', 'notifyStaffMailCheck', 'notifyInboxScriptTest',
         'autoBunker', 'lastBunkerCheck', 'bunkerCheckInProgress',
         'autoBunkerExtend', 'bunkerExtendPending', 'bunkerExpiresAt',
@@ -2370,7 +2482,7 @@ if (currentPath.includes("/authenticated/")) {
 
         // Config values
         'crimeInterval', 'gtaInterval', 'jailbreakInterval', 'jailCheckInterval', 'boozeInterval',
-        'boozeBuyAmount', 'boozeBuyMaxByRank', 'boozeSellAmount', 'bunkerCheckInterval', 'scrapyardCheckInterval',
+        'pickpocketName', 'boozeBuyAmount', 'boozeBuyMaxByRank', 'boozeSellAmount', 'bunkerCheckInterval', 'scrapyardCheckInterval',
 
         // Action tracking
         'actionStartTime',
@@ -2428,7 +2540,9 @@ if (currentPath.includes("/authenticated/")) {
     { id: 2, name: "Rob gas station", element: "ctl00_main_btnCrime2" },
     { id: 3, name: "Sell illegal weapons", element: "ctl00_main_btnCrime3" },
     { id: 4, name: "Rob a store", element: "ctl00_main_btnCrime4" },
-    { id: 5, name: "Rob a bank", element: "ctl00_main_btnCrime5" }
+    { id: 5, name: "Rob a bank", element: "ctl00_main_btnCrime5" },
+    // v17.71 - needs a victim name (Settings > Crime Options > Pickpocket victim name)
+    { id: 6, name: "Pick a player's pockets", element: "ctl00_main_btnCrime6" }
   ];
 
   const gtaOptions = [
@@ -4504,6 +4618,7 @@ let logoutNotificationSent = false;
       // bunker expiry warning mail - v17.41), or a Telegram inbox/mail
       // alert enabled
       if (!state.autoOC && !state.autoDTM && !state.autoTravelAfterDTM && !state.autoBunkerExtend &&
+          !state.autoDeletePickpocketMail &&
           !(telegramConfig.enabled && (telegramConfig.notifyMessages || telegramConfig.notifyInboxScriptTest || telegramConfig.notifyStaffMailCheck))) return;
 
       const inboxURL = `${location.origin}/authenticated/mailbox.aspx?p=m`;
@@ -4583,6 +4698,40 @@ let logoutNotificationSent = false;
 
         // Check DTM invite - use localStorage to track if already processed
         const isDTMInvite = DTM_INVITE_ROW_REGEX.test(rowText);
+
+        // v17.71 - queue EVERY DTM invitation row for deletion 5 minutes after it is
+        // first seen, not just the one that gets accepted. Before this, the only
+        // scheduleMailDeletion() call for a DTM invite was at the end of
+        // handleNewDTMInvite(), so every other invite - blocked by the 2-hour
+        // cooldown, "already processing", the 15-minute age check or the
+        // whitelist - was never queued. The sweep only caught those that happened
+        // to be 5+ minutes old when the accepted invite's timer fired, and an
+        // invite arriving after you accepted is almost always younger than that,
+        // so it was left behind. Only while Auto DTM is on (the script is
+        // handling invites then); with it off, invites are left for you to accept.
+        if (isDTMInvite && state.autoDTM) {
+          if (!getPendingMailDeletions()[String(mailId)]) {
+            scheduleMailDeletion(mailId, MAIL_DELETE_DELAY_MS);
+          }
+        }
+
+        // v17.69.2 - queue "DTM notification" mails for deletion 5 minutes after
+        // first seen (same delay as invite mails). Skipped if already queued, so
+        // rescans don't keep pushing the timer back.
+        if (!isDTMInvite && DTM_NOTIFICATION_ROW_REGEX.test(rowText)) {
+          if (!getPendingMailDeletions()[String(mailId)]) {
+            scheduleMailDeletion(mailId, MAIL_DELETE_DELAY_MS);
+          }
+        }
+
+        // v17.71 - queue "picked your pockets" mails for deletion 5 minutes after
+        // first seen (same delay as invite mails). Skipped if already queued, so
+        // rescans don't keep pushing the timer back.
+        if (state.autoDeletePickpocketMail && PICKPOCKET_MAIL_REGEX.test(rowText)) {
+          if (!getPendingMailDeletions()[String(mailId)]) {
+            scheduleMailDeletion(mailId, MAIL_DELETE_DELAY_MS);
+          }
+        }
 
         // v17.34 - Check DTM completion mail (4th trigger for the travel-
         // back queue, alongside Complete DTM button + the two buy-drugs
@@ -5892,6 +6041,13 @@ let logoutNotificationSent = false;
   // the invite detector in unifiedMailCheck() and the delete sweep below so
   // the two can't drift apart.
   const DTM_INVITE_ROW_REGEX = /(dtm\s*invitation|dtm\s*invite|drug\s*trade)/i;
+  // v17.69.2 - "DTM notification" mails (e.g. "<name> has kicked you from his
+  // DTM. Any money already put in is lost."). Same 5-minute MAIL_DELETE_DELAY_MS
+  // rule and same queue as the DTM/OC invite mails.
+  const DTM_NOTIFICATION_ROW_REGEX = /dtm\s*notification/i;
+  // v17.71 - "Someone picked your pockets!" / "<name> picked your pockets!" mails.
+  // Matching just "picked your pockets" covers both subjects. Same 5-minute rule.
+  const PICKPOCKET_MAIL_REGEX = /picked\s+your\s+pockets?/i;
 
   function getPendingMailDeletions() {
     try {
@@ -5952,14 +6108,23 @@ let logoutNotificationSent = false;
     const checkbox = targetRow.querySelector('input[type="checkbox"]');
     if (!checkbox) return 'no-control';
 
-    // Rows to delete: the target, plus other old DTM invites if target is one
+    // Rows to delete: the target, plus every other mail of the same kind that is
+    // at least 5 minutes old, when the target is a DTM invite, a "DTM
+    // notification" mail (v17.69.2) or a "picked your pockets" mail (v17.71).
+    // OC invites and anything else still delete one row.
     const toDelete = [{ row: targetRow, cb: checkbox, id: String(mailId) }];
-    if (DTM_INVITE_ROW_REGEX.test(targetRow.textContent || '')) {
+    const sweepRules = [
+      { re: DTM_INVITE_ROW_REGEX,       label: 'DTM invite' },
+      { re: DTM_NOTIFICATION_ROW_REGEX, label: 'DTM notification' },
+      { re: PICKPOCKET_MAIL_REGEX,      label: 'pickpocket' }
+    ];
+    const sweepRule = sweepRules.find(r => r.re.test(targetRow.textContent || ''));
+    if (sweepRule) {
       const cutoff = Date.now() - MAIL_DELETE_DELAY_MS;
       for (const row of rows) {
         if (row === targetRow) continue;
         const text = row.textContent || '';
-        if (!DTM_INVITE_ROW_REGEX.test(text)) continue;
+        if (!sweepRule.re.test(text)) continue;
         const cb = row.querySelector('input[type="checkbox"]');
         const id = rowMailId(row);
         if (!cb || !id) continue;
@@ -5999,9 +6164,9 @@ let logoutNotificationSent = false;
     }
 
     if (toDelete.length > 1) {
-      console.log(`[TMN][MAIL] Deleting ${toDelete.length} DTM invite mails: ${toDelete.map(i => i.id).join(', ')}`);
+      console.log(`[TMN][MAIL] Deleting ${toDelete.length} ${sweepRule ? sweepRule.label : ''} mails: ${toDelete.map(i => i.id).join(', ')}`);
     } else {
-      console.log(`[TMN][MAIL] Deleting invite mail ${mailId}`);
+      console.log(`[TMN][MAIL] Deleting mail ${mailId}`);
     }
     if (Array.isArray(sweptIds)) toDelete.forEach(item => sweptIds.push(item.id));
     deleteBtn.click();
@@ -6036,8 +6201,8 @@ let logoutNotificationSent = false;
 
     // Not on the mailbox page — go there first
     if (getCurrentPage() !== 'mailbox') {
-      console.log(`[TMN][MAIL] ${due.length} invite mail(s) due for deletion — opening mailbox`);
-      updateStatus('Deleting accepted invite mail...');
+      console.log(`[TMN][MAIL] ${due.length} mail(s) due for deletion — opening mailbox`);
+      updateStatus('Deleting queued mail...');
       safeNavigate('/authenticated/mailbox.aspx?p=m&' + Date.now());
       return true;
     }
@@ -6052,7 +6217,7 @@ let logoutNotificationSent = false;
         // need their own queue entries
         swept.forEach(sid => { delete pending[sid]; });
         savePendingMailDeletions(pending);
-        updateStatus(swept.length > 1 ? `${swept.length} DTM invite mails deleted` : `Invite mail ${id} deleted`);
+        updateStatus(swept.length > 1 ? `${swept.length} mails deleted` : `Mail ${id} deleted`);
         return true;
       }
       if (result === 'not-found') {
@@ -6303,6 +6468,30 @@ let logoutNotificationSent = false;
     return false;
   }
 
+  // v17.72 - Fixes "hit and miss" car-transport and OC/DTM Classifieds
+  // auto-add (and the same latent race in bunker/scrapyard navigation,
+  // never reported but present too): safeNavigate() doesn't fire the
+  // actual window.location.href assignment immediately - it's always
+  // scheduled 1.1-1.9s later ("quick") or 1.2-3s later ("normal"). Every
+  // feature that navigates toward a target page (bunker, scrapyard, OC/DTM
+  // add, car-transport, travel-back) calls safeNavigate() again on EVERY
+  // mainLoop tick for as long as it isn't on the target page yet - that's
+  // intentional, so it keeps retrying while a page loads. But mainLoop
+  // itself re-ticks every 1.8-3.2s, which overlaps the 1.1-1.9s "quick"
+  // delay window: often the first scheduled navigation fires before the
+  // next tick, but when the timing lines up unluckily, mainLoop calls
+  // safeNavigate() again BEFORE the first one has fired, stacking a
+  // second, competing window.location.href assignment. The browser then
+  // aborts/restarts the in-flight navigation for the newer one - at best
+  // wasted time, at worst (if it keeps happening) the page never actually
+  // finishes loading within a feature's watchdog window at all, which is
+  // exactly what "hit and miss" looks like from the outside.
+  // Fix: track when a previously-scheduled navigation is due to fire, and
+  // ignore a repeat call while one is still pending instead of stacking a
+  // second one - the original, already-queued navigation is left to
+  // complete on its own.
+  let navigatePendingUntil = 0;
+
   function safeNavigate(url) {
     // CRITICAL: Always check jail state before navigation
     if (state.inJail && !url.includes('jail.aspx')) {
@@ -6310,8 +6499,16 @@ let logoutNotificationSent = false;
       return true;
     }
 
+    // v17.72 - a navigation is already scheduled and hasn't fired yet -
+    // don't stack a second, competing one (see comment above).
+    if (Date.now() < navigatePendingUntil) {
+      return state.isPerformingAction;
+    }
+
     if (state.isPerformingAction) {
       updateStatus("Completing current action before navigation...");
+      const delay = randomDelay(DELAYS.normal);
+      navigatePendingUntil = Date.now() + delay;
       setTimeout(() => {
         state.isPerformingAction = false;
         state.currentAction = '';
@@ -6319,11 +6516,12 @@ let logoutNotificationSent = false;
         GM_setValue('actionStartTime', 0);
         saveState();
         window.location.href = url;
-      }, randomDelay(DELAYS.normal));
+      }, delay);
       return true;
     } else {
       // Human-like delay before navigation
       const delay = randomDelay(DELAYS.quick);
+      navigatePendingUntil = Date.now() + delay;
       setTimeout(() => {
         window.location.href = url;
       }, delay);
@@ -6386,11 +6584,17 @@ let logoutNotificationSent = false;
     updateStatus("Attempting crime...");
 
     let availableCrimes = [];
+    let pickpocketSkippedNoName = false;
 
     if (state.selectedCrimes.length > 0) {
       availableCrimes = state.selectedCrimes.map(crimeId => {
         const crime = crimeOptions.find(c => c.id === crimeId);
         if (crime) {
+          // v17.71 - pickpocket needs a victim name; never click it with a blank one
+          if (crime.id === 6 && !(config.pickpocketName || '').trim()) {
+            pickpocketSkippedNoName = true;
+            return null;
+          }
           const btn = document.getElementById(crime.element);
           if (btn && !btn.disabled) {
             return btn;
@@ -6405,6 +6609,18 @@ let logoutNotificationSent = false;
           availableCrimes.push(btn);
         }
       }
+    }
+
+    if (availableCrimes.length === 0 && pickpocketSkippedNoName) {
+      // Only pickpocket is ticked and no victim name is set. Not a loading problem,
+      // so don't enter the reload/retry loop below - just wait one interval.
+      updateStatus("Pickpocket is ticked but no victim name is set in Settings - skipping");
+      state.isPerformingAction = false;
+      state.currentAction = '';
+      GM_setValue('actionStartTime', 0);
+      state.lastCrime = now;
+      saveState();
+      return;
     }
 
     if (availableCrimes.length === 0) {
@@ -6448,6 +6664,38 @@ let logoutNotificationSent = false;
     localStorage.removeItem('tmnCrimeRetryCount');
 
     const randomBtn = availableCrimes[Math.floor(Math.random() * availableCrimes.length)];
+
+    // v17.71 - pickpocket: type the saved victim name into the name box first
+    if (randomBtn.id === 'ctl00_main_btnCrime6') {
+      const victim = (config.pickpocketName || '').trim();
+      const nameBox = document.getElementById('ctl00_main_tbPickPocket');
+      const boxRetryKey = 'tmnPickpocketBoxRetry';
+      if (!nameBox || !victim) {
+        const n = parseInt(localStorage.getItem(boxRetryKey) || '0', 10);
+        state.isPerformingAction = false;
+        state.currentAction = '';
+        GM_setValue('actionStartTime', 0);
+        if (n < 3) {
+          localStorage.setItem(boxRetryKey, String(n + 1));
+          state.needsRefresh = true;
+          saveState();
+          updateStatus(`Pickpocket name box not found - reloading (${n + 1}/3)`);
+          return;
+        }
+        localStorage.removeItem(boxRetryKey);
+        state.lastCrime = now;
+        saveState();
+        updateStatus("Pickpocket name box not found - skipped this cycle");
+        return;
+      }
+      localStorage.removeItem(boxRetryKey);
+      nameBox.value = victim;
+      try { nameBox.dispatchEvent(new Event('input',  { bubbles: true })); } catch (e) {}
+      try { nameBox.dispatchEvent(new Event('change', { bubbles: true })); } catch (e) {}
+      console.log(`[TMN] Pickpocket: victim name filled in (${victim})`);
+      updateStatus(`Attempting pickpocket on ${victim}...`);
+    }
+
     randomBtn.click();
 
     state.lastCrime = now;
@@ -8053,13 +8301,14 @@ let logoutNotificationSent = false;
   const CAR_TRANSPORT_CITY_IDS = {
     'paris': '1',
     'las vegas': '2',
+    'amsterdam': '3', // v17.73 - confirmed via actual ddlCities HTML
     'sydney': '4',
     'london': '5',
     'new york': '6',
     'toronto': '7'
-    // NOTE: option value "3" hasn't been seen yet. If TMN's ddlCities list
-    // ever shows a city not in this map, transport is skipped (with a
-    // warning) rather than guessing - add it here once known.
+    // Full 7-city list confirmed. If TMN ever adds another city not in this
+    // map, transport is skipped (with a warning) rather than guessing - add
+    // it here once known.
   };
 
   function transportCarsToHotCity() {
@@ -8977,7 +9226,7 @@ let logoutNotificationSent = false;
     wrapper.innerHTML = `
       <div class="card">
         <div class="card-header d-flex justify-content-between align-items-center" id="tmn-drag-handle" style="cursor: grab;">
-          <strong>TMN TDS Auto v17.69</strong>
+          <strong>TMN TDS Auto v17.73</strong>
           <div>
             <button id="tmn-lock-btn" class="btn btn-sm btn-outline-secondary me-1" title="Lock/Unlock position">ð</button>
             <button id="tmn-settings-btn" class="btn btn-sm btn-outline-secondary me-1" title="Settings">
@@ -9129,6 +9378,16 @@ let logoutNotificationSent = false;
                 <label class="form-label">Interval (sec):
                   <input type="number" id="tmn-crime-interval" class="form-control form-control-sm tmn-compact-input" value="${config.crimeInterval}" min="1" max="999">
                 </label>
+              </div>
+              <div class="mb-3">
+                <label class="form-label">Pickpocket victim name:
+                  <input type="text" id="tmn-pickpocket-name" class="form-control form-control-sm" style="width: 220px;" maxlength="40" placeholder="Player name">
+                </label>
+                <small class="text-muted d-block">Typed into the name box when "Pick a player's pockets" is ticked above. If left empty, pickpocket is skipped.</small>
+              </div>
+              <div class="form-check form-switch mb-3">
+                <input class="form-check-input" type="checkbox" id="tmn-auto-delete-pickpocket-mail">
+                <label class="form-check-label" for="tmn-auto-delete-pickpocket-mail" title="Deletes mails containing &quot;picked your pockets&quot; (with or without a name) 5 minutes after the script first sees them, the same rule as accepted invite mails. Turning this off also stops the mailbox being scanned if nothing else needs it.">🗑️ Auto-delete "picked your pockets" mails (5 min)</label>
               </div>
 
               <hr style="border-color:#1f2937">
@@ -9623,6 +9882,8 @@ let logoutNotificationSent = false;
     shadowRoot.querySelector("#tmn-auto-add-oc").checked = state.autoAddOC;
     shadowRoot.querySelector("#tmn-auto-add-dtm").checked = state.autoAddDTM;
     shadowRoot.querySelector("#tmn-auto-buy-oc-item").checked = state.autoBuyOCItem;
+    shadowRoot.querySelector("#tmn-pickpocket-name").value = config.pickpocketName || '';
+    shadowRoot.querySelector("#tmn-auto-delete-pickpocket-mail").checked = state.autoDeletePickpocketMail;
 
     // Initialize ALL ON/OFF toggle
     const allToggle = shadowRoot.querySelector("#tmn-auto-all");
@@ -10282,6 +10543,17 @@ let logoutNotificationSent = false;
         }
         saveState();
       });
+    });
+
+    // v17.71 - pickpocket victim name (saved as you type) and mail-cleanup switch
+    shadowRoot.querySelector('#tmn-pickpocket-name').addEventListener('input', e => {
+      config.pickpocketName = e.target.value.trim();
+      GM_setValue('pickpocketName', config.pickpocketName);
+    });
+    shadowRoot.querySelector('#tmn-auto-delete-pickpocket-mail').addEventListener('change', e => {
+      state.autoDeletePickpocketMail = e.target.checked;
+      saveState();
+      updateStatus('🗑️ Auto-delete pickpocket mails ' + (state.autoDeletePickpocketMail ? 'Enabled' : 'Disabled'));
     });
 
     // Interval inputs
@@ -11064,7 +11336,7 @@ async function mainLoop() {
     // useless if unifiedMailCheck() never runs in the first place for a
     // Bunker-Extend-only setup (no OC/DTM/Travel, no relevant Telegram
     // toggles) - the inner gate already allowed it, this outer gate didn't.
-    if ((state.autoOC || state.autoDTM || state.autoTravelAfterDTM || state.autoBunkerExtend || (telegramConfig.enabled && (telegramConfig.notifyMessages || telegramConfig.notifyInboxScriptTest || telegramConfig.notifyStaffMailCheck)))
+    if ((state.autoOC || state.autoDTM || state.autoTravelAfterDTM || state.autoBunkerExtend || state.autoDeletePickpocketMail || (telegramConfig.enabled && (telegramConfig.notifyMessages || telegramConfig.notifyInboxScriptTest || telegramConfig.notifyStaffMailCheck)))
         && tabManager.isMasterTab) {
       const lastMailCheck = parseInt(localStorage.getItem('tmnLastMailCheckTs') || '0', 10);
       const mailCheckNow = Date.now();
@@ -11636,7 +11908,7 @@ async function mainLoop() {
 
     // Show appropriate status based on tab status
     if (tabManager.isMasterTab) {
-      updateStatus("TMN TDS Auto v17.69 loaded - Master tab (single tab mode)");
+      updateStatus("TMN TDS Auto v17.73 loaded - Master tab (single tab mode)");
     } else {
       updateStatus("⏸ Secondary tab - close this tab or it will remain inactive");
     }

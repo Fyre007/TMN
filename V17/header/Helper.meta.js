@@ -1,8 +1,8 @@
 // ==UserScript==
-// @name         TMN TDS Auto v17.73
+// @name         TMN TDS Auto v17.74
 // @namespace    http://tampermonkey.net/
-// @version      17.73
-// @description  v17.73 — Add missing Amsterdam mapping for car-transport (confirmed full 7-city list)
+// @version      17.74
+// @description  v17.74 — Script now pauses (exits) on the trade page
 // @author       You
 // @match        *://www.tmn2010.net/login.aspx*
 // @match        *://www.tmn2010.net/authenticated/*

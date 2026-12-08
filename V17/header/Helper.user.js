@@ -1,8 +1,8 @@
 // ==UserScript==
-// @name         TMN TDS Auto v17.73
+// @name         TMN TDS Auto v17.74
 // @namespace    http://tampermonkey.net/
-// @version      17.73
-// @description  v17.73 — Add missing Amsterdam mapping for car-transport (confirmed full 7-city list)
+// @version      17.74
+// @description  v17.74 — Script now pauses (exits) on the trade page
 // @author       You
 // @match        *://www.tmn2010.net/login.aspx*
 // @match        *://www.tmn2010.net/authenticated/*
@@ -22,6 +22,19 @@
 // ==/UserScript==
 
 /*
+TMN TDS Auto v17.74 — changelog
+
+NEW IN v17.74:
+- Added /authenticated/trade.aspx to EXCLUDED_PAGES, the list of pages where
+  the script pauses. On any page in that list the whole script exits at
+  start-up (no automation, no panel, no mail checks in that tab) until you
+  leave the page - same as the forum, personal, store (p=b) and statistics
+  (p=C/G/p/n) pages already in the list. The match is a "contains" test on the
+  path plus query string, so it also covers trade.aspx with any query string
+  after it.
+
+--- v17.73 changelog below ---
+
 TMN TDS Auto v17.73 — changelog
 
 FIX IN v17.73:
@@ -1281,6 +1294,7 @@ No changes intended to bypass site detection or restrictions; reliability/load c
     '/authenticated/forum.aspx',
     '/authenticated/personal.aspx',
     '/authenticated/store.aspx?p=b',
+    '/authenticated/trade.aspx',
     '/authenticated/statistics.aspx?p=C',
     '/authenticated/statistics.aspx?p=G',
     '/authenticated/statistics.aspx?p=p',
@@ -1621,7 +1635,7 @@ No changes intended to bypass site detection or restrictions; reliability/load c
         document.body.appendChild(loginOverlay);
       }
       console.log("[TMN AutoLogin]", message);
-      loginOverlay.textContent = `TMN TDS AutoLogin v17.73\n${message}`;
+      loginOverlay.textContent = `TMN TDS AutoLogin v17.74\n${message}`;
     }
 
     function clearTimers() {
@@ -9226,7 +9240,7 @@ let logoutNotificationSent = false;
     wrapper.innerHTML = `
       <div class="card">
         <div class="card-header d-flex justify-content-between align-items-center" id="tmn-drag-handle" style="cursor: grab;">
-          <strong>TMN TDS Auto v17.73</strong>
+          <strong>TMN TDS Auto v17.74</strong>
           <div>
             <button id="tmn-lock-btn" class="btn btn-sm btn-outline-secondary me-1" title="Lock/Unlock position">ð</button>
             <button id="tmn-settings-btn" class="btn btn-sm btn-outline-secondary me-1" title="Settings">
@@ -11908,7 +11922,7 @@ async function mainLoop() {
 
     // Show appropriate status based on tab status
     if (tabManager.isMasterTab) {
-      updateStatus("TMN TDS Auto v17.73 loaded - Master tab (single tab mode)");
+      updateStatus("TMN TDS Auto v17.74 loaded - Master tab (single tab mode)");
     } else {
       updateStatus("⏸ Secondary tab - close this tab or it will remain inactive");
     }

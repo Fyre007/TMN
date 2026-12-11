@@ -1,8 +1,8 @@
 // ==UserScript==
-// @name         TMN TDS Auto v17.74
+// @name         TMN TDS Auto v17.75
 // @namespace    http://tampermonkey.net/
-// @version      17.74
-// @description  v17.74 — Script now pauses (exits) on the trade page
+// @version      17.75
+// @description  v17.75 — Fix: state.inJail could get permanently stuck true, silently stopping crime/GTA/booze/bunker/mail-deletion/etc. forever
 // @author       You
 // @match        *://www.tmn2010.net/login.aspx*
 // @match        *://www.tmn2010.net/authenticated/*

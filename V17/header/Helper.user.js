@@ -1,8 +1,8 @@
 // ==UserScript==
-// @name         TMN TDS Auto v17.74
+// @name         TMN TDS Auto v17.75
 // @namespace    http://tampermonkey.net/
-// @version      17.74
-// @description  v17.74 — Script now pauses (exits) on the trade page
+// @version      17.75
+// @description  v17.75 — Fix: state.inJail could get permanently stuck true, silently stopping crime/GTA/booze/bunker/mail-deletion/etc. forever
 // @author       You
 // @match        *://www.tmn2010.net/login.aspx*
 // @match        *://www.tmn2010.net/authenticated/*
@@ -22,7 +22,36 @@
 // ==/UserScript==
 
 /*
-TMN TDS Auto v17.74 — changelog
+TMN TDS Auto v17.75 — changelog
+
+FIX IN v17.75:
+- state.inJail could get stuck true permanently, even though the player
+  was no longer in jail - silently stopping crime, GTA, booze, bunker,
+  scrapyard, car-transport, travel-back, mail deletion, and everything else
+  gated on "not in jail", with NO error or warning anywhere. Reported as
+  "DTM notification mail not deleting after 40 mins", but confirmed via
+  console (tmnDebugState.inJail === true while the player was actually
+  free) to be this, not a mail-specific bug at all - the mail was correctly
+  detected and queued for deletion right on schedule, but
+  checkAndProcessMailDeletions() is gated by "!state.inJail", so once that
+  flag got stuck, it (and everything else behind the same gate) just
+  stopped, silently, forever.
+  Root cause: checkJailStateOnAnyPage() (runs every mainLoop tick, on every
+  page) only ever had a path to SET state.inJail = true (when it spots
+  "you are in jail"/"you have been jailed" text on a non-jail page) - it
+  never had a path back to false. The only other place that writes
+  state.inJail is processJailPage(), which only runs when actually on
+  jail.aspx. So if the player got released/broke out/bailed in any way the
+  script didn't catch while literally on the jail page, the flag never got
+  cleared, and successfully loading any other page afterward (which,
+  correctly, never shows jail text) just fell straight through to
+  "return state.inJail" without ever resetting it - stuck true forever.
+  Fix: successfully viewing a non-jail page with no jail text on it IS
+  proof the player is free (TMN doesn't let a jailed player view other
+  authenticated pages at all), so that branch now also clears a stale
+  state.inJail = true back to false when it finds no jail text, exactly
+  mirroring the "just got released" handling processJailPage() already
+  does on the jail page itself.
 
 NEW IN v17.74:
 - Added /authenticated/trade.aspx to EXCLUDED_PAGES, the list of pages where
@@ -1635,7 +1664,7 @@ No changes intended to bypass site detection or restrictions; reliability/load c
         document.body.appendChild(loginOverlay);
       }
       console.log("[TMN AutoLogin]", message);
-      loginOverlay.textContent = `TMN TDS AutoLogin v17.74\n${message}`;
+      loginOverlay.textContent = `TMN TDS AutoLogin v17.75\n${message}`;
     }
 
     function clearTimers() {
@@ -6458,6 +6487,32 @@ let logoutNotificationSent = false;
       return true;
     }
 
+    // v17.75 - CRITICAL FIX: this branch previously only ever SET inJail to
+    // true and had no path back to false unless the script happened to be
+    // on the jail page itself (processJailPage() is the only other place
+    // that writes state.inJail, and it only runs when currentPage ===
+    // 'jail'). If the player broke out/bailed/served their time in any way
+    // the script didn't catch while actually on jail.aspx (e.g. released
+    // between checks, or jail ended while the script was sitting on some
+    // other page), state.inJail stayed stuck true FOREVER - every page
+    // after that keeps reaching this exact branch, finding no jail text
+    // (correctly, since TMN doesn't let a jailed player view other
+    // authenticated pages at all - successfully loading one proves they're
+    // free), but never clearing the flag. Every feature gated on
+    // !state.inJail (crime/GTA/booze/bunker/scrapyard/car-transport/
+    // travel-back/mail deletion/etc.) then silently stops forever with no
+    // error - this is what made "DTM notification not deleting after 40
+    // mins" look like a mail-specific bug when it was really this.
+    // Fix: successfully viewing a non-jail page with no jail text on it is
+    // proof of being free, so clear a stale true back to false here too.
+    if (state.inJail) {
+      state.inJail = false;
+      console.log('[TMN][JAIL] inJail was stuck true with no jail text on this page - clearing (player is free)');
+      updateStatus(`${state.playerName || 'Player'} is free - ready for actions`);
+      state.needsRefresh = true;
+      saveState();
+    }
+
     return state.inJail;
   }
 
@@ -9240,7 +9295,7 @@ let logoutNotificationSent = false;
     wrapper.innerHTML = `
       <div class="card">
         <div class="card-header d-flex justify-content-between align-items-center" id="tmn-drag-handle" style="cursor: grab;">
-          <strong>TMN TDS Auto v17.74</strong>
+          <strong>TMN TDS Auto v17.75</strong>
           <div>
             <button id="tmn-lock-btn" class="btn btn-sm btn-outline-secondary me-1" title="Lock/Unlock position">ð</button>
             <button id="tmn-settings-btn" class="btn btn-sm btn-outline-secondary me-1" title="Settings">
@@ -11922,7 +11977,7 @@ async function mainLoop() {
 
     // Show appropriate status based on tab status
     if (tabManager.isMasterTab) {
-      updateStatus("TMN TDS Auto v17.74 loaded - Master tab (single tab mode)");
+      updateStatus("TMN TDS Auto v17.75 loaded - Master tab (single tab mode)");
     } else {
       updateStatus("⏸ Secondary tab - close this tab or it will remain inactive");
     }

@@ -1,8 +1,8 @@
 // ==UserScript==
-// @name         TMN TDS Auto v17.75
+// @name         TMN TDS Auto v17.76
 // @namespace    http://tampermonkey.net/
-// @version      17.75
-// @description  v17.75 — Fix: state.inJail could get permanently stuck true, silently stopping crime/GTA/booze/bunker/mail-deletion/etc. forever
+// @version      17.76
+// @description  v17.76 — Fix: Telegram alerts (bunker deposit, bank withdrawal, protection expiry) were hit and miss - added retrying outbox + fixed their triggers
 // @author       You
 // @match        *://www.tmn2010.net/login.aspx*
 // @match        *://www.tmn2010.net/authenticated/*

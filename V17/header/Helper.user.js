@@ -1,8 +1,8 @@
 // ==UserScript==
-// @name         TMN TDS Auto v17.75
+// @name         TMN TDS Auto v17.76
 // @namespace    http://tampermonkey.net/
-// @version      17.75
-// @description  v17.75 — Fix: state.inJail could get permanently stuck true, silently stopping crime/GTA/booze/bunker/mail-deletion/etc. forever
+// @version      17.76
+// @description  v17.76 — Fix: Telegram alerts (bunker deposit, bank withdrawal, protection expiry) were hit and miss - added retrying outbox + fixed their triggers
 // @author       You
 // @match        *://www.tmn2010.net/login.aspx*
 // @match        *://www.tmn2010.net/authenticated/*
@@ -22,7 +22,37 @@
 // ==/UserScript==
 
 /*
-TMN TDS Auto v17.75 — changelog
+TMN TDS Auto v17.76 — changelog
+
+FIX IN v17.76 - Telegram alerts "hit and miss" (bullet deposits, bank
+withdrawals, protection expiring). Several separate causes:
+- Root cause shared by ALL Telegram alerts: sendTelegramMessage() fired a
+  single GM_xmlhttpRequest and forgot it - any network blip, timeout, 429
+  rate limit or page reload mid-request lost the alert for good, and callers
+  set their "already alerted" latch before sending so it was never retried.
+  Now every message is written to a localStorage OUTBOX first and only
+  removed once Telegram returns 200. Failures/timeouts/429 stay queued and
+  are retried with backoff from every mainLoop tick (even while paused) and
+  on every page load, so an alert cut off by a reload is resent by the next
+  page. Permanent 4xx errors (bad token/chat id) are dropped, entries older
+  than 6h or after 12 attempts are dropped, an in-flight marker stops two
+  tabs double-sending (worst case after an unlucky reload is one duplicate).
+- Bullet deposit alert: sent right AFTER depositBtn.click(), which starts a
+  full ASP.NET postback; whenever the reload beat the request the alert was
+  lost. Now queued BEFORE the click. Same bug fixed for the "Bunker
+  Extended" alert, which was inside a setTimeout after the click that never
+  runs if the reload wins.
+- Bank withdrawal alert: de-duplicated on the last label text forever, so a
+  second withdrawal with an identical amount (same deposit repeated =
+  identical "a total of $X" text) was silently skipped. Now one alert per
+  page load of the result label plus a 30s same-text guard. Also checked once
+  at page load (not only from mainLoop) so navigating away before the first
+  tick can't skip it.
+- Protection expiring alerts: only fired if the check happened to run during
+  a 1-hour window (11-12h or 5-6h left); if the PC/tab/script wasn't running
+  then, the warning was skipped permanently. Now each warning fires as soon
+  as the remaining time is at or below its threshold and it hasn't been
+  sent (if first seen already under 6h, only the 6h alert is sent).
 
 FIX IN v17.75:
 - state.inJail could get stuck true permanently, even though the player
@@ -1664,7 +1694,7 @@ No changes intended to bypass site detection or restrictions; reliability/load c
         document.body.appendChild(loginOverlay);
       }
       console.log("[TMN AutoLogin]", message);
-      loginOverlay.textContent = `TMN TDS AutoLogin v17.75\n${message}`;
+      loginOverlay.textContent = `TMN TDS AutoLogin v17.76\n${message}`;
     }
 
     function clearTimers() {
@@ -2673,6 +2703,108 @@ if (currentPath.includes("/authenticated/")) {
 
   const TELEGRAM_SEND_TIMEOUT_MS = 15000;
 
+  // v17.76 - Telegram OUTBOX. Previously sendTelegramMessage() fired a single
+  // GM_xmlhttpRequest and forgot about it: any network blip, timeout, 429
+  // rate-limit, or - most commonly - the page navigating/reloading right
+  // after the send (bunker deposit and bunker extend both click a button
+  // that triggers a full ASP.NET postback, then send) silently lost the
+  // alert, with no retry and no trace. Every caller also set its own
+  // "already alerted" latch BEFORE sending, so a lost send was never
+  // retried either. This is why bullet-deposit / bank-withdrawal /
+  // protection alerts were "hit and miss".
+  // Now: every message is first written to a localStorage outbox, then sent.
+  // It is only removed once Telegram answers 200. Failures stay queued and
+  // are retried (backoff, honours 429 retry_after) from every mainLoop tick
+  // and on every page load, so a send interrupted by a reload is simply
+  // re-sent by the next page. Permanent errors (400/401/403) and anything
+  // older than the max age are dropped.
+  const LS_TELEGRAM_OUTBOX = 'tmnTelegramOutbox';
+  const TELEGRAM_OUTBOX_MAX_AGE_MS = 6 * 60 * 60 * 1000; // protection warnings stay useful for hours
+  const TELEGRAM_OUTBOX_MAX_ATTEMPTS = 12;
+  const TELEGRAM_INFLIGHT_GRACE_MS = TELEGRAM_SEND_TIMEOUT_MS + 5000;
+
+  function readTelegramOutbox() {
+    try {
+      const raw = localStorage.getItem(LS_TELEGRAM_OUTBOX);
+      const arr = raw ? JSON.parse(raw) : [];
+      return Array.isArray(arr) ? arr : [];
+    } catch (e) { return []; }
+  }
+  function writeTelegramOutbox(arr) {
+    try { localStorage.setItem(LS_TELEGRAM_OUTBOX, JSON.stringify(arr)); } catch (e) {}
+  }
+  // Re-read before mutating so concurrent tabs/page loads don't clobber each other.
+  function updateTelegramOutboxItem(id, mutator) {
+    const arr = readTelegramOutbox();
+    const idx = arr.findIndex(it => it.id === id);
+    if (idx === -1) return;
+    const keep = mutator(arr[idx]);
+    if (keep === false) arr.splice(idx, 1);
+    writeTelegramOutbox(arr);
+  }
+
+  function flushTelegramOutbox() {
+    if (!telegramConfig.enabled || !telegramConfig.botToken || !telegramConfig.chatId) return;
+    const now = Date.now();
+    let arr = readTelegramOutbox();
+    if (!arr.length) return;
+
+    // Drop expired / exhausted entries
+    const live = arr.filter(it => now - it.ts <= TELEGRAM_OUTBOX_MAX_AGE_MS && (it.attempts || 0) < TELEGRAM_OUTBOX_MAX_ATTEMPTS);
+    if (live.length !== arr.length) { writeTelegramOutbox(live); arr = live; }
+
+    for (const item of arr) {
+      if (item.inflightAt && now - item.inflightAt < TELEGRAM_INFLIGHT_GRACE_MS) continue; // another call/tab is sending it
+      if (item.nextAt && now < item.nextAt) continue; // backing off
+
+      // Claim it (persisted, so a second tab / the next page load won't double-send while this is in flight)
+      updateTelegramOutboxItem(item.id, it => { it.inflightAt = now; it.attempts = (it.attempts || 0) + 1; });
+
+      const url = `https://api.telegram.org/bot${telegramConfig.botToken}/sendMessage`;
+      GM_xmlhttpRequest({
+        method: 'POST',
+        url: url,
+        timeout: TELEGRAM_SEND_TIMEOUT_MS,
+        headers: { 'Content-Type': 'application/json' },
+        data: JSON.stringify({ chat_id: telegramConfig.chatId, text: item.text, parse_mode: 'HTML' }),
+        onload: function(response) {
+          if (response.status === 200) {
+            console.log('[Telegram] Message sent successfully!');
+            updateTelegramOutboxItem(item.id, () => false);
+            return;
+          }
+          console.error('[Telegram] Failed to send message:', response.status, response.responseText);
+          if (response.status === 429) {
+            let waitS = 5;
+            try { waitS = (JSON.parse(response.responseText).parameters || {}).retry_after || 5; } catch (e) {}
+            updateTelegramOutboxItem(item.id, it => { it.inflightAt = 0; it.nextAt = Date.now() + (waitS + 1) * 1000; });
+          } else if (response.status >= 400 && response.status < 500) {
+            // 400/401/403/404: bad token/chat/formatting - retrying won't help
+            console.error('[Telegram] Permanent error - dropping message');
+            updateTelegramOutboxItem(item.id, () => false);
+          } else {
+            const backoff = Math.min(60000, 2000 * Math.pow(2, Math.min(it_attempts(item.id), 5)));
+            updateTelegramOutboxItem(item.id, it => { it.inflightAt = 0; it.nextAt = Date.now() + backoff; });
+          }
+        },
+        onerror: function(error) {
+          console.error('[Telegram] Network error - will retry:', error);
+          const backoff = Math.min(60000, 2000 * Math.pow(2, Math.min(it_attempts(item.id), 5)));
+          updateTelegramOutboxItem(item.id, it => { it.inflightAt = 0; it.nextAt = Date.now() + backoff; });
+        },
+        ontimeout: function() {
+          console.error('[Telegram] Send timed out - will retry');
+          const backoff = Math.min(60000, 2000 * Math.pow(2, Math.min(it_attempts(item.id), 5)));
+          updateTelegramOutboxItem(item.id, it => { it.inflightAt = 0; it.nextAt = Date.now() + backoff; });
+        }
+      });
+    }
+  }
+  function it_attempts(id) {
+    const it = readTelegramOutbox().find(x => x.id === id);
+    return it ? (it.attempts || 1) : 1;
+  }
+
   function sendTelegramMessage(message) {
     console.log('[Telegram] Attempting to send message...');
 
@@ -2686,35 +2818,16 @@ if (currentPath.includes("/authenticated/")) {
       return;
     }
 
-    const url = `https://api.telegram.org/bot${telegramConfig.botToken}/sendMessage`;
-
-    GM_xmlhttpRequest({
-      method: 'POST',
-      url: url,
-      timeout: TELEGRAM_SEND_TIMEOUT_MS,
-      headers: {
-        'Content-Type': 'application/json'
-      },
-      data: JSON.stringify({
-        chat_id: telegramConfig.chatId,
-        text: message,
-        parse_mode: 'HTML'
-      }),
-      onload: function(response) {
-        if (response.status === 200) {
-          console.log('[Telegram] Message sent successfully!');
-        } else {
-          console.error('[Telegram] Failed to send message:', response.status);
-          console.error('[Telegram] Response:', response.responseText);
-        }
-      },
-      onerror: function(error) {
-        console.error('[Telegram] Network error:', error);
-      },
-      ontimeout: function() {
-        console.error('[Telegram] Send timed out');
-      }
+    // Persist FIRST so a reload/navigation right after this call can't lose it
+    const arr = readTelegramOutbox();
+    arr.push({
+      id: Date.now().toString(36) + Math.random().toString(36).slice(2, 8),
+      text: message,
+      ts: Date.now(),
+      attempts: 0
     });
+    writeTelegramOutbox(arr.slice(-50));
+    flushTelegramOutbox();
   }
 
   // Repeat a Telegram message N times with a small gap — used for high-urgency
@@ -2843,6 +2956,9 @@ if (currentPath.includes("/authenticated/")) {
   // there's no id to key off - an exact text match is enough to know we've
   // already alerted on this particular withdrawal.
   const LS_BANK_WITHDRAWAL_LAST_TEXT = 'tmnBankWithdrawalLastText';
+  const LS_BANK_WITHDRAWAL_LAST_TS = 'tmnBankWithdrawalLastTs'; // v17.76
+  const BANK_WITHDRAWAL_DEDUP_WINDOW_MS = 30 * 1000; // v17.76
+  let bankWithdrawalAlertedEl = null; // v17.76 - per-page-load latch (new page = new element)
   const BANK_WITHDRAWAL_RE = /Money from your bank account has been given back to you with\s*([\d.]+)%\s*interest,\s*a total of\s*\$?\s*([\d,]+)/i;
 
   function checkForBankWithdrawal() {
@@ -2857,15 +2973,29 @@ if (currentPath.includes("/authenticated/")) {
     const match = text.match(BANK_WITHDRAWAL_RE);
     if (!match) return false;
 
-    let lastSent = '';
+    // v17.76 - dedup fix. This used to compare against the last alerted label
+    // text FOREVER, so a second withdrawal with the identical amount (same
+    // deposit repeated -> same "a total of $X" text) was treated as "already
+    // alerted" and silently never sent. Now: one alert per label ELEMENT
+    // (every page load builds a fresh element, so each new postback result
+    // alerts exactly once), plus a short time-window guard on the text so a
+    // quick reload of the same result page can't double-alert.
+    if (bankWithdrawalAlertedEl === msgEl) return false;
+    let lastSent = '', lastSentTs = 0;
     try {
       lastSent = localStorage.getItem(LS_BANK_WITHDRAWAL_LAST_TEXT) || '';
+      lastSentTs = parseInt(localStorage.getItem(LS_BANK_WITHDRAWAL_LAST_TS) || '0', 10);
     } catch (e) { /* ignore storage errors */ }
 
-    if (lastSent === text) return false; // already alerted on this exact withdrawal
+    if (lastSent === text && Date.now() - lastSentTs < BANK_WITHDRAWAL_DEDUP_WINDOW_MS) {
+      bankWithdrawalAlertedEl = msgEl;
+      return false;
+    }
 
+    bankWithdrawalAlertedEl = msgEl;
     try {
       localStorage.setItem(LS_BANK_WITHDRAWAL_LAST_TEXT, text);
+      localStorage.setItem(LS_BANK_WITHDRAWAL_LAST_TS, String(Date.now()));
     } catch (e) { /* ignore storage errors */ }
 
     const interestPct = match[1];
@@ -4417,28 +4547,36 @@ let logoutNotificationSent = false;
     if (remaining <= 0) return;
 
     const hours = remaining / 3600000;
+    const timeLeft = `${Math.floor(hours)}h ${Math.floor((remaining % 3600000) / 60000)}m`;
 
-    // 12-hour warning (between 11.5h and 12.5h to avoid re-firing)
+    // v17.76 - catch-up thresholds instead of 1-hour windows. The old checks
+    // only fired if this ran during a narrow slice (11-12h / 5-6h left): if
+    // the browser/tab/script wasn't running during that hour (PC asleep,
+    // tab discarded, secondary tab, paused/jailed, a long page load...) the
+    // warning was skipped for good - hence "hit and miss". Now each
+    // warning fires as soon as the remaining time is AT OR BELOW its
+    // threshold and it hasn't been sent yet. If the first check after a gap
+    // is already inside the 6h range, only the 6h warning is sent (the 12h
+    // one is marked done so you don't get two stale alerts back to back).
     const sent12h = localStorage.getItem('tmnProtWarn12h');
-    if (!sent12h && hours <= 12 && hours > 11) {
+    const sent6h = localStorage.getItem('tmnProtWarn6h');
+
+    if (!sent6h && hours <= 6) {
+      localStorage.setItem('tmnProtWarn6h', 'true');
+      localStorage.setItem('tmnProtWarn12h', 'true');
+      sendTelegramMessage(
+        '🚨 <b>Protection Expiring in ~6 Hours!</b>\n\n' +
+        `Player: ${state.playerName || 'Unknown'}\n` +
+        `Time remaining: ${timeLeft}\n\n` +
+        '🛡️ New player protection ending soon — prepare for attacks!'
+      );
+    } else if (!sent12h && hours <= 12 && hours > 6) {
       localStorage.setItem('tmnProtWarn12h', 'true');
       sendTelegramMessage(
         '⚠️ <b>Protection Expiring in ~12 Hours!</b>\n\n' +
         `Player: ${state.playerName || 'Unknown'}\n` +
-        `Time remaining: ${Math.floor(hours)}h ${Math.floor((remaining % 3600000) / 60000)}m\n\n` +
+        `Time remaining: ${timeLeft}\n\n` +
         '🛡️ New player protection will end soon'
-      );
-    }
-
-    // 6-hour warning (between 5.5h and 6.5h)
-    const sent6h = localStorage.getItem('tmnProtWarn6h');
-    if (!sent6h && hours <= 6 && hours > 5) {
-      localStorage.setItem('tmnProtWarn6h', 'true');
-      sendTelegramMessage(
-        '🚨 <b>Protection Expiring in ~6 Hours!</b>\n\n' +
-        `Player: ${state.playerName || 'Unknown'}\n` +
-        `Time remaining: ${Math.floor(hours)}h ${Math.floor((remaining % 3600000) / 60000)}m\n\n` +
-        '🛡️ New player protection ending soon — prepare for attacks!'
       );
     }
   }
@@ -7311,6 +7449,14 @@ let logoutNotificationSent = false;
       saveState();
       console.log(`[TMN][BUNKER-EXT] Buying Artillery Bunker 14-day extension (${BUNKER_EXT_COST} credits)`);
       updateStatus(`Extending Artillery Bunker (14 days, ${BUNKER_EXT_COST} credits)...`);
+      // v17.76 - queue the alert BEFORE the click (it used to live in the
+      // setTimeout below, which never runs if the postback reload wins - the
+      // exact race described above - so "Bunker Extended" alerts were lost).
+      sendTelegramMessage(
+        '🔫 <b>Bunker Extended</b>\n\n' +
+        `Player: ${state.playerName || 'Unknown'}\n` +
+        `+14 days for ${BUNKER_EXT_COST} credits`
+      );
       extBtn.click();
 
       setTimeout(() => {
@@ -7319,11 +7465,6 @@ let logoutNotificationSent = false;
         GM_setValue('actionStartTime', 0);
         saveState();
         updateStatus("✅ Artillery Bunker extended 14 days");
-        sendTelegramMessage(
-          '🔫 <b>Bunker Extended</b>\n\n' +
-          `Player: ${state.playerName || 'Unknown'}\n` +
-          `+14 days for ${BUNKER_EXT_COST} credits`
-        );
         location.reload();
       }, 1500);
     } else {
@@ -8110,18 +8251,23 @@ let logoutNotificationSent = false;
     scheduleOCDTMAction(
       `🔫 Depositing ${amount} ${depositFMJ ? 'FMJ' : 'JHP'} to Artillery Bunker`,
       () => {
-        depositBtn.click();
-        state.isPerformingAction = false;
-        state.currentAction = '';
-        GM_setValue('actionStartTime', 0);
-        saveState();
-        updateStatus(`✅ Deposited ${amount} ${depositFMJ ? 'FMJ' : 'JHP'} to bunker`);
+        // v17.76 - queue the Telegram alert BEFORE clicking. The click starts a
+        // full postback/reload; sending after it raced the page unload and the
+        // alert was lost whenever the reload won (the "hit and miss" bullet
+        // deposit alerts). The alert is now persisted to the outbox first, so
+        // even if the request is cut off by the reload the next page resends it.
         sendTelegramMessage(
           '🔫 <b>Bunker Deposit</b>\n\n' +
           `Player: ${state.playerName || 'Unknown'}\n` +
           `Deposited: ${amount} ${depositFMJ ? 'FMJ' : 'JHP'}\n` +
           (depositFMJ && jhpOnHand > 0 ? 'JHP still on hand - will deposit next cycle' : '✅ Automation resumed')
         );
+        state.isPerformingAction = false;
+        state.currentAction = '';
+        GM_setValue('actionStartTime', 0);
+        saveState();
+        updateStatus(`✅ Deposited ${amount} ${depositFMJ ? 'FMJ' : 'JHP'} to bunker`);
+        depositBtn.click();
       }
     );
   }
@@ -9295,7 +9441,7 @@ let logoutNotificationSent = false;
     wrapper.innerHTML = `
       <div class="card">
         <div class="card-header d-flex justify-content-between align-items-center" id="tmn-drag-handle" style="cursor: grab;">
-          <strong>TMN TDS Auto v17.75</strong>
+          <strong>TMN TDS Auto v17.76</strong>
           <div>
             <button id="tmn-lock-btn" class="btn btn-sm btn-outline-secondary me-1" title="Lock/Unlock position">ð</button>
             <button id="tmn-settings-btn" class="btn btn-sm btn-outline-secondary me-1" title="Settings">
@@ -11194,6 +11340,10 @@ async function mainLoop() {
       return;
     }
 
+    // v17.76 - retry any Telegram alert that failed or was cut off by a page
+    // reload (runs even while automation is paused, e.g. staff check alerts)
+    try { flushTelegramOutbox(); } catch (e) {}
+
     if (automationPaused) {
       setTimeout(mainLoop, 1800 + Math.floor(Math.random() * 1400));
       return;
@@ -11972,12 +12122,20 @@ async function mainLoop() {
     // Initialize hot city detection (scrapes stats page if we're on it)
     try { initHotCity(); } catch (e) { console.warn('[TMN][HotCity] init error:', e); }
 
+    // v17.76 - deliver any Telegram alert that a previous page load failed to
+    // get out (e.g. cut off by the bunker-deposit postback reload)
+    try { flushTelegramOutbox(); } catch (e) {}
+    // v17.76 - bank withdrawal result label exists only on the page the
+    // postback lands on; check it at load too so a quick navigation away
+    // before the first mainLoop tick can't skip it.
+    try { if (tabManager.isMasterTab) checkForBankWithdrawal(); } catch (e) {}
+
     // NOTE: Mail checking is now integrated into mainLoop (Priority 3) with localStorage-based cooldown.
     // No separate timer needed - survives page navigations unlike the old setInterval/setTimeout approach.
 
     // Show appropriate status based on tab status
     if (tabManager.isMasterTab) {
-      updateStatus("TMN TDS Auto v17.75 loaded - Master tab (single tab mode)");
+      updateStatus("TMN TDS Auto v17.76 loaded - Master tab (single tab mode)");
     } else {
       updateStatus("⏸ Secondary tab - close this tab or it will remain inactive");
     }

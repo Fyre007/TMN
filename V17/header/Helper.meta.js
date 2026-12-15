@@ -1,8 +1,8 @@
 // ==UserScript==
-// @name         TMN TDS Auto v17.76
+// @name         TMN TDS Auto v17.77
 // @namespace    http://tampermonkey.net/
-// @version      17.76
-// @description  v17.76 — Fix: Telegram alerts (bunker deposit, bank withdrawal, protection expiry) were hit and miss - added retrying outbox + fixed their triggers
+// @version      17.77
+// @description  v17.77 — New: You Just Got Shot 5x Telegram alert (shooter, bullets, health lost, current HP). Fix: duplicate Telegram alerts (bunker deposit etc.)
 // @author       You
 // @match        *://www.tmn2010.net/login.aspx*
 // @match        *://www.tmn2010.net/authenticated/*

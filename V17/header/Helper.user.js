@@ -1,8 +1,8 @@
 // ==UserScript==
-// @name         TMN TDS Auto v17.76
+// @name         TMN TDS Auto v17.77
 // @namespace    http://tampermonkey.net/
-// @version      17.76
-// @description  v17.76 — Fix: Telegram alerts (bunker deposit, bank withdrawal, protection expiry) were hit and miss - added retrying outbox + fixed their triggers
+// @version      17.77
+// @description  v17.77 — New: You Just Got Shot 5x Telegram alert (shooter, bullets, health lost, current HP). Fix: duplicate Telegram alerts (bunker deposit etc.)
 // @author       You
 // @match        *://www.tmn2010.net/login.aspx*
 // @match        *://www.tmn2010.net/authenticated/*
@@ -22,6 +22,50 @@
 // ==/UserScript==
 
 /*
+TMN TDS Auto v17.77 — changelog
+
+MATCHER FIX (final v17.77) - You Got Shot alert never fired:
+- The real mail is titled "You just got shot!" - the v17.77 matcher only
+  accepted "You got shot", so it never matched. Now matches both.
+- Parser updated to the real body: "Savage has just shot 143 FMJ Bullets at
+  you. You survived and lost 0% health!" - extracts shooter (Savage),
+  bullets (143 FMJ), result (survived) and health lost (0%). Alert shows
+  those plus your current health, sent 5x.
+- Removed first-run baselining for this alert: it would have silently
+  swallowed the first real shot mail after updating. The 15-minute age check
+  already prevents old mails spamming.
+
+NEW IN v17.77 - "You Got Shot" inbox alert:
+- When an inbox mail titled "You Got Shot" arrives, a Telegram alert is sent
+  5x (same urgency as the staff/script-check alerts) showing the shooter's
+  name, how much health was lost (both read from the mail body), and your
+  CURRENT health. A short excerpt of the raw mail body is included too. If the
+  shooter can't be parsed it falls back to the mail's sender (labelled).
+  New setting "Notify when You Got Shot" (default on) in the Telegram
+  settings. It uses its own mail-ID high-water mark (first run baselines the
+  inbox so old shot mails don't spam), ignores mails 15+ min old, and always
+  skips the generic "New Message!" alert for the same mail so it can't
+  double up.
+  NOTE: the exact wording of the game's shot message was not available when
+  this was written, so shooter/health-lost are extracted with several common
+  phrasings ("shot by X", "X shot you", "lost N%", "N% health", "N HP").
+  If either shows as unknown/sender, paste one real shot mail and the pattern
+  can be tuned to it exactly.
+
+FIX IN v17.77 - duplicate Telegram alerts:
+- The v17.76 outbox resent any message that was still "in flight" when the
+  page reloaded. Those requests had already been handed to Tampermonkey and
+  were delivered, so every alert followed by a reload (bunker deposit, invites
+  etc.) arrived twice. Cut-off in-flight messages are now treated as
+  delivered; genuine failures (network error/timeout/429/5xx) are still
+  retried.
+- Bunker deposit: FMJ and JHP are separate submits, so a cycle with both sent
+  two alerts. Now ONE combined alert ("Deposited: X FMJ + Y JHP") is sent
+  after the last deposit of the burst. The deposit/extend click now waits (max
+  3s) for the alert to be delivered before reloading the page.
+- Repeated (5x) alerts are all queued up-front with a stagger instead of 5
+  timers that die if the page reloads after the first.
+
 TMN TDS Auto v17.76 — changelog
 
 FIX IN v17.76 - Telegram alerts "hit and miss" (bullet deposits, bank
@@ -1694,7 +1738,7 @@ No changes intended to bypass site detection or restrictions; reliability/load c
         document.body.appendChild(loginOverlay);
       }
       console.log("[TMN AutoLogin]", message);
-      loginOverlay.textContent = `TMN TDS AutoLogin v17.76\n${message}`;
+      loginOverlay.textContent = `TMN TDS AutoLogin v17.77\n${message}`;
     }
 
     function clearTimers() {
@@ -2069,7 +2113,8 @@ if (currentPath.includes("/authenticated/")) {
     messageCheckInterval: GM_getValue('messageCheckInterval', 60),
     notifySqlCheck: GM_getValue('notifySqlCheck', true),
     notifyLogout: GM_getValue('notifyLogout', true),
-    notifyBankWithdrawal: GM_getValue('notifyBankWithdrawal', true)
+    notifyBankWithdrawal: GM_getValue('notifyBankWithdrawal', true),
+    notifyShot: GM_getValue('notifyShot', true) // v17.77 - "You Got Shot" inbox alert (5x)
 };
 
   function saveTelegramConfig() {
@@ -2085,6 +2130,7 @@ if (currentPath.includes("/authenticated/")) {
     GM_setValue('notifySqlCheck', telegramConfig.notifySqlCheck);
     GM_setValue('notifyLogout', telegramConfig.notifyLogout);
     GM_setValue('notifyBankWithdrawal', telegramConfig.notifyBankWithdrawal);
+    GM_setValue('notifyShot', telegramConfig.notifyShot);
   }
 
   // ---------------------------
@@ -2546,7 +2592,7 @@ if (currentPath.includes("/authenticated/")) {
         'selectedCrimes', 'selectedGTAs', 'playerName', 'inJail', 'crimeCollapsed', 'gtaCollapsed',
         'boozeCollapsed', 'panelMinimized', 'lastJailCheck', 'currentAction', 'needsRefresh', 'pendingAction',
         'autoOC', 'autoDTM', 'autoAddOC', 'ocReadyForAddAt', 'ocAddedThisCycle', 'ocAdsCheckInProgress', 'autoAddDTM', 'dtmAddedThisCycle', 'autoBuyOCItem', 'autoDeletePickpocketMail', 'ocItemBuyInvite', 'ocItemBuyKind', 'ocItemBuyStage', 'ocItemBuyStageAt', 'ocItemBuyStartedAt',
-        'lastStaffScriptMailId', 'lastScriptTestMailId', 'lastNotifiedMailId', 'notifyStaffMailCheck', 'notifyInboxScriptTest',
+        'lastStaffScriptMailId', 'lastScriptTestMailId', 'lastNotifiedMailId', 'lastShotMailId', 'notifyShot', 'notifyStaffMailCheck', 'notifyInboxScriptTest',
         'autoBunker', 'lastBunkerCheck', 'bunkerCheckInProgress',
         'autoBunkerExtend', 'bunkerExtendPending', 'bunkerExpiresAt',
         'autoScrapyard', 'lastScrapyardCheck', 'scrapyardCheckInProgress',
@@ -2749,6 +2795,24 @@ if (currentPath.includes("/authenticated/")) {
     let arr = readTelegramOutbox();
     if (!arr.length) return;
 
+    // v17.77 - DUPLICATE FIX. An item still marked in-flight long after its
+    // grace period means the page navigated away while the request was out
+    // (its onload never ran to remove it). The request had already been handed
+    // to Tampermonkey, which carries on after the page unloads, so it WAS
+    // delivered - v17.76 resent these, which is what made every alert that is
+    // followed by a page reload (bunker deposit, invites, etc.) arrive twice.
+    // Real failures (network error / timeout / 429 / 5xx) still call back
+    // while the page is alive and are retried; only the cut-off case is now
+    // treated as delivered.
+    arr = arr.filter(it => {
+      if (it.inflightAt && now - it.inflightAt >= TELEGRAM_INFLIGHT_GRACE_MS) {
+        console.log('[Telegram] Dropping in-flight message cut off by page reload (already handed to the extension, not resending to avoid a duplicate)');
+        return false;
+      }
+      return true;
+    });
+    writeTelegramOutbox(arr);
+
     // Drop expired / exhausted entries
     const live = arr.filter(it => now - it.ts <= TELEGRAM_OUTBOX_MAX_AGE_MS && (it.attempts || 0) < TELEGRAM_OUTBOX_MAX_ATTEMPTS);
     if (live.length !== arr.length) { writeTelegramOutbox(live); arr = live; }
@@ -2771,6 +2835,7 @@ if (currentPath.includes("/authenticated/")) {
           if (response.status === 200) {
             console.log('[Telegram] Message sent successfully!');
             updateTelegramOutboxItem(item.id, () => false);
+            settleTelegram(item.id);
             return;
           }
           console.error('[Telegram] Failed to send message:', response.status, response.responseText);
@@ -2782,6 +2847,7 @@ if (currentPath.includes("/authenticated/")) {
             // 400/401/403/404: bad token/chat/formatting - retrying won't help
             console.error('[Telegram] Permanent error - dropping message');
             updateTelegramOutboxItem(item.id, () => false);
+            settleTelegram(item.id);
           } else {
             const backoff = Math.min(60000, 2000 * Math.pow(2, Math.min(it_attempts(item.id), 5)));
             updateTelegramOutboxItem(item.id, it => { it.inflightAt = 0; it.nextAt = Date.now() + backoff; });
@@ -2800,45 +2866,59 @@ if (currentPath.includes("/authenticated/")) {
       });
     }
   }
+  // v17.77 - optional "message is out" callbacks, so a caller that is about to
+  // trigger a page reload (bunker deposit/extend click) can wait for delivery.
+  const telegramSettleCallbacks = {};
+  function settleTelegram(id) {
+    const cb = telegramSettleCallbacks[id];
+    if (cb) { delete telegramSettleCallbacks[id]; try { cb(); } catch (e) {} }
+  }
   function it_attempts(id) {
     const it = readTelegramOutbox().find(x => x.id === id);
     return it ? (it.attempts || 1) : 1;
   }
 
-  function sendTelegramMessage(message) {
+  function sendTelegramMessage(message, onSettled, delayMs = 0) {
     console.log('[Telegram] Attempting to send message...');
 
     if (!telegramConfig.enabled) {
       console.log('[Telegram] Notifications are disabled in settings');
+      if (onSettled) { try { onSettled(); } catch (e) {} }
       return;
     }
 
     if (!telegramConfig.botToken || !telegramConfig.chatId) {
       console.error('[Telegram] Bot Token or Chat ID is missing!');
+      if (onSettled) { try { onSettled(); } catch (e) {} }
       return;
     }
 
     // Persist FIRST so a reload/navigation right after this call can't lose it
+    const id = Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
+    if (onSettled) telegramSettleCallbacks[id] = onSettled;
     const arr = readTelegramOutbox();
     arr.push({
-      id: Date.now().toString(36) + Math.random().toString(36).slice(2, 8),
+      id: id,
       text: message,
       ts: Date.now(),
-      attempts: 0
+      attempts: 0,
+      nextAt: delayMs > 0 ? Date.now() + delayMs : 0
     });
     writeTelegramOutbox(arr.slice(-50));
-    flushTelegramOutbox();
+    if (delayMs > 0) setTimeout(flushTelegramOutbox, delayMs + 50);
+    else flushTelegramOutbox();
   }
 
   // Repeat a Telegram message N times with a small gap — used for high-urgency
   // staff/script-test inbox alerts so they aren't easy to miss.
   function sendRepeatedTelegramMessage(message, count = 5, delayMs = 1500, label = 'Repeated alert') {
     const repeats = Math.max(1, Math.min(10, parseInt(count, 10) || 5));
+    // v17.77 - all copies are queued in the outbox immediately with a stagger
+    // (nextAt), instead of 5 setTimeouts that die if the page reloads after
+    // the first one. Whichever page is loaded sends the ones that are due.
     for (let i = 0; i < repeats; i++) {
-      setTimeout(() => {
-        console.log(`[Telegram] ${label} ${i + 1}/${repeats}`);
-        sendTelegramMessage(message);
-      }, i * delayMs);
+      console.log(`[Telegram] ${label} ${i + 1}/${repeats} queued`);
+      sendTelegramMessage(message, null, i * delayMs);
     }
   }
 
@@ -2880,6 +2960,80 @@ if (currentPath.includes("/authenticated/")) {
       '\n\n👉 Please open your TMN inbox and respond/check the message.';
 
     sendRepeatedTelegramMessage(msg, 5, 1500, 'Stipe/Snail/Geff staff mail alert');
+  }
+
+  // ---------------------------
+  // "You Got Shot" inbox alert (v17.77)
+  // ---------------------------
+  function isShotMail(subject, rowText) {
+    return /you\s+(?:just\s+)?(?:got|were|have\s+been)\s+(?:just\s+)?shot/i.test(`${subject || ''} ${rowText || ''}`);
+  }
+
+  // Pulls the shooter's name and the health lost out of the mail body. The
+  // exact wording of the game's message isn't known for certain, so this tries
+  // several common phrasings and falls back to the mail's sender; the alert
+  // also always includes a short excerpt of the raw body so nothing is hidden
+  // if a pattern misses.
+  function parseShotMail(sender, body) {
+    const t = String(body || '').replace(/\s+/g, ' ').trim();
+    const NAME = '([A-Za-z0-9_\\-\\.\\[\\]]+)';
+    let shooter = '';
+    const shooterPats = [
+      new RegExp(NAME + '\\s+has\\s+just\\s+shot\\b', 'i'),
+      new RegExp(NAME + '\\s+(?:just\\s+)?shot\\s+(?:\\d[\\d,]*\\s+)?(?:FMJ|JHP)', 'i'),
+      new RegExp('shot\\s+(?:you\\s+)?by\\s+' + NAME, 'i'),
+      new RegExp(NAME + '\\s+(?:has\\s+)?shot\\s+you', 'i'),
+      new RegExp('(?:shooter|attacker|shot\\s+by)\\s*[:\\-]?\\s*' + NAME, 'i'),
+      new RegExp('(?:you\\s+were|you\\s+got)\\s+shot\\s+(?:at\\s+)?(?:by|from)\\s+' + NAME, 'i')
+    ];
+    for (const re of shooterPats) {
+      const m = t.match(re);
+      if (m && m[1] && !/^(you|and|the|a|an|by|at)$/i.test(m[1])) { shooter = m[1]; break; }
+    }
+    let shooterFromSender = false;
+    if (!shooter && sender) { shooter = String(sender).trim(); shooterFromSender = true; }
+
+    let lost = '';
+    const lostPats = [
+      [/lost\s+(\d+(?:[.,]\d+)?)\s*%/i, '%'],
+      [/(\d+(?:[.,]\d+)?)\s*%\s*(?:of\s+)?(?:your\s+)?(?:health|hp|damage)/i, '%'],
+      [/lost\s+(\d+(?:[.,]\d+)?)\s*(?:health|hp)\b/i, ' HP'],
+      [/(?:damage|health|hp)[^0-9]{0,25}(\d+(?:[.,]\d+)?)\s*(%|hp\b)?/i, null]
+    ];
+    for (const [re, unit] of lostPats) {
+      const m = t.match(re);
+      if (m && m[1]) {
+        lost = m[1] + (unit !== null ? unit : (m[2] && /hp/i.test(m[2]) ? ' HP' : '%'));
+        break;
+      }
+    }
+    let bullets = '';
+    const bm = t.match(/shot\s+(\d[\d,]*)\s+(FMJ|JHP)[^.]*?\s+at\s+you/i);
+    if (bm) bullets = `${bm[1]} ${bm[2].toUpperCase()}`;
+    const outcome = /you\s+survived/i.test(t) ? 'survived' : (/you\s+(?:died|were\s+killed)/i.test(t) ? 'DIED' : '');
+    return { shooter, shooterFromSender, lost, bullets, outcome, text: t };
+  }
+
+  function sendShotAlert(mailId, sender, subject, body) {
+    const info = parseShotMail(sender, body);
+    let hpNow = '';
+    try {
+      const h = getHealthPercent();
+      if (typeof h === 'number' && isFinite(h)) hpNow = `${Math.round(h * 10) / 10}%`;
+    } catch (e) {}
+    const excerpt = info.text ? `\n\n<pre>${escapeHtml(info.text.substring(0, 300))}</pre>` : '';
+    const msg =
+      '🔫 <b>YOU GOT SHOT!</b>\n\n' +
+      `Player: ${escapeHtml(state.playerName || 'Unknown')}\n` +
+      `Shooter: <b>${escapeHtml(info.shooter || 'Unknown')}</b>${info.shooterFromSender ? ' (mail sender)' : ''}\n` +
+      (info.bullets ? `Bullets: ${escapeHtml(info.bullets)}\n` : '') +
+      (info.outcome ? `Result: ${escapeHtml(info.outcome)}\n` : '') +
+      `Health lost: <b>${escapeHtml(info.lost || 'unknown')}</b>\n` +
+      `Current health: <b>${escapeHtml(hpNow || 'unknown')}</b>\n` +
+      `Time: ${formatDateUK()}\n` +
+      `Mail ID: ${escapeHtml(mailId || 'Unknown')}` +
+      excerpt;
+    sendRepeatedTelegramMessage(msg, 5, 1500, 'You Got Shot alert');
   }
 
   function testTelegramConnection() {
@@ -4800,7 +4954,7 @@ let logoutNotificationSent = false;
       // alert enabled
       if (!state.autoOC && !state.autoDTM && !state.autoTravelAfterDTM && !state.autoBunkerExtend &&
           !state.autoDeletePickpocketMail &&
-          !(telegramConfig.enabled && (telegramConfig.notifyMessages || telegramConfig.notifyInboxScriptTest || telegramConfig.notifyStaffMailCheck))) return;
+          !(telegramConfig.enabled && (telegramConfig.notifyMessages || telegramConfig.notifyInboxScriptTest || telegramConfig.notifyStaffMailCheck || telegramConfig.notifyShot))) return;
 
       const inboxURL = `${location.origin}/authenticated/mailbox.aspx?p=m`;
       const inboxRes = await gmGet(inboxURL);
@@ -5083,6 +5237,28 @@ let logoutNotificationSent = false;
           // All checks passed — this is a genuinely new OC invite
           console.log(`[TMN][MAIL] ✅ OC invite PASSED dedup! id=${mailId} subject="${subject}"`);
           await handleNewOCInvite(mailId, href);
+          continue;
+        }
+
+        // v17.77 - "You Got Shot" inbox alert: 5x spam with shooter, health lost and
+        // current HP. Own high-water mark (works even if general New Message alerts are
+        // off) and ALWAYS continues for shot mails so the generic "New Message!" alert
+        // below can't fire a second, duplicate notification for the same mail.
+        if (telegramConfig.enabled && telegramConfig.notifyShot && isShotMail(subject, rowText)) {
+          const lastShotId = GM_getValue('lastShotMailId', null);
+          const numericShotId = parseInt(mailId, 10) || 0;
+          if (numericShotId > Number(lastShotId || 0)) {
+            GM_setValue('lastShotMailId', numericShotId);
+            const shotTs = parseTMNDateFromText(rowText);
+            if (isOlderThanMs(shotTs, INVITE_STALE_MS)) {
+              console.log(`[TMN][MAIL] You Got Shot alert skipped - 15min+ old id=${mailId}`);
+            } else {
+              let shotBody = '';
+              try { shotBody = await fetchMailContentById(href) || ''; } catch (e) { shotBody = ''; }
+              console.log(`[TMN][MAIL] You Got Shot detected - alerting 5x id=${mailId}`);
+              sendShotAlert(mailId, sender, subject, shotBody);
+            }
+          }
           continue;
         }
 
@@ -7452,21 +7628,29 @@ let logoutNotificationSent = false;
       // v17.76 - queue the alert BEFORE the click (it used to live in the
       // setTimeout below, which never runs if the postback reload wins - the
       // exact race described above - so "Bunker Extended" alerts were lost).
+      let extClicked = false;
+      const doExtClick = () => {
+        if (extClicked) return;
+        extClicked = true;
+        extBtn.click();
+        // cleanup/reload only AFTER the click (it used to run on its own 1.5s
+        // timer, which could now fire before a delayed click)
+        setTimeout(() => {
+          state.isPerformingAction = false;
+          state.currentAction = '';
+          GM_setValue('actionStartTime', 0);
+          saveState();
+          updateStatus("✅ Artillery Bunker extended 14 days");
+          location.reload();
+        }, 1500);
+      };
       sendTelegramMessage(
         '🔫 <b>Bunker Extended</b>\n\n' +
         `Player: ${state.playerName || 'Unknown'}\n` +
-        `+14 days for ${BUNKER_EXT_COST} credits`
+        `+14 days for ${BUNKER_EXT_COST} credits`,
+        doExtClick
       );
-      extBtn.click();
-
-      setTimeout(() => {
-        state.isPerformingAction = false;
-        state.currentAction = '';
-        GM_setValue('actionStartTime', 0);
-        saveState();
-        updateStatus("✅ Artillery Bunker extended 14 days");
-        location.reload();
-      }, 1500);
+      setTimeout(doExtClick, 3000); // v17.77 - click once the alert is out (or after 3s at most)
     } else {
       // Button not found - Credits page layout may have changed. Don't
       // clear bunkerExtendPending; it'll simply retry on the next tick /
@@ -8256,18 +8440,45 @@ let logoutNotificationSent = false;
         // alert was lost whenever the reload won (the "hit and miss" bullet
         // deposit alerts). The alert is now persisted to the outbox first, so
         // even if the request is cut off by the reload the next page resends it.
-        sendTelegramMessage(
-          '🔫 <b>Bunker Deposit</b>\n\n' +
-          `Player: ${state.playerName || 'Unknown'}\n` +
-          `Deposited: ${amount} ${depositFMJ ? 'FMJ' : 'JHP'}\n` +
-          (depositFMJ && jhpOnHand > 0 ? 'JHP still on hand - will deposit next cycle' : '✅ Automation resumed')
-        );
-        state.isPerformingAction = false;
-        state.currentAction = '';
-        GM_setValue('actionStartTime', 0);
-        saveState();
-        updateStatus(`✅ Deposited ${amount} ${depositFMJ ? 'FMJ' : 'JHP'} to bunker`);
-        depositBtn.click();
+        // v17.77 - FMJ and JHP are separate form submits, so a cycle with both
+        // used to send TWO "Bunker Deposit" alerts. Amounts are now accumulated
+        // across the burst and ONE combined alert is sent after the last
+        // deposit. The click waits (max 3s) for the alert to be delivered so
+        // the reload can't cut it off - which also removes the need to resend.
+        let acc = {};
+        try { acc = JSON.parse(localStorage.getItem('tmnBunkerDepositAcc') || '{}') || {}; } catch (e) { acc = {}; }
+        const typeKey = depositFMJ ? 'FMJ' : 'JHP';
+        acc[typeKey] = (Number(acc[typeKey]) || 0) + Number(amount);
+        const moreToDeposit = depositFMJ && jhpOnHand > 0;
+        let clicked = false;
+        // isPerformingAction stays true until the click actually happens, so
+        // mainLoop can't re-enter doBunkerSubmit during the (<=3s) wait and
+        // queue a second deposit of the same amount.
+        const doClick = () => {
+          if (clicked) return;
+          clicked = true;
+          state.isPerformingAction = false;
+          state.currentAction = '';
+          GM_setValue('actionStartTime', 0);
+          saveState();
+          updateStatus(`✅ Deposited ${amount} ${typeKey} to bunker`);
+          depositBtn.click();
+        };
+        if (moreToDeposit) {
+          try { localStorage.setItem('tmnBunkerDepositAcc', JSON.stringify(acc)); } catch (e) {}
+          doClick();
+        } else {
+          try { localStorage.removeItem('tmnBunkerDepositAcc'); } catch (e) {}
+          const parts = Object.keys(acc).filter(k => acc[k] > 0).map(k => `${Number(acc[k]).toLocaleString()} ${k}`);
+          sendTelegramMessage(
+            '🔫 <b>Bunker Deposit</b>\n\n' +
+            `Player: ${state.playerName || 'Unknown'}\n` +
+            `Deposited: ${parts.join(' + ')}\n` +
+            '✅ Automation resumed',
+            doClick
+          );
+          setTimeout(doClick, 3000);
+        }
       }
     );
   }
@@ -9441,7 +9652,7 @@ let logoutNotificationSent = false;
     wrapper.innerHTML = `
       <div class="card">
         <div class="card-header d-flex justify-content-between align-items-center" id="tmn-drag-handle" style="cursor: grab;">
-          <strong>TMN TDS Auto v17.76</strong>
+          <strong>TMN TDS Auto v17.77</strong>
           <div>
             <button id="tmn-lock-btn" class="btn btn-sm btn-outline-secondary me-1" title="Lock/Unlock position">ð</button>
             <button id="tmn-settings-btn" class="btn btn-sm btn-outline-secondary me-1" title="Settings">
@@ -9855,6 +10066,10 @@ let logoutNotificationSent = false;
                 <div class="form-check mb-2">
                   <input class="form-check-input" type="checkbox" id="tmn-notify-bank">
                   <label class="form-check-label" for="tmn-notify-bank">Notify on Bank Withdrawal</label>
+                </div>
+                <div class="form-check">
+                  <input class="form-check-input" type="checkbox" id="tmn-notify-shot">
+                  <label class="form-check-label" for="tmn-notify-shot">Notify when You Got Shot (5x alert: shooter + health lost + current HP)</label>
                 </div>
 
                 <button id="tmn-test-telegram" class="btn btn-sm btn-outline-success">Test Connection</button>
@@ -11036,6 +11251,11 @@ let logoutNotificationSent = false;
       saveTelegramConfig();
    });
 
+    shadowRoot.querySelector("#tmn-notify-shot").checked = telegramConfig.notifyShot;
+    shadowRoot.querySelector("#tmn-notify-shot").addEventListener('change', e => {
+      telegramConfig.notifyShot = e.target.checked;
+      saveTelegramConfig();
+    });
     shadowRoot.querySelector("#tmn-notify-bank").checked = telegramConfig.notifyBankWithdrawal;
 
     shadowRoot.querySelector("#tmn-notify-bank").addEventListener('change', e => {
@@ -11555,7 +11775,7 @@ async function mainLoop() {
     // useless if unifiedMailCheck() never runs in the first place for a
     // Bunker-Extend-only setup (no OC/DTM/Travel, no relevant Telegram
     // toggles) - the inner gate already allowed it, this outer gate didn't.
-    if ((state.autoOC || state.autoDTM || state.autoTravelAfterDTM || state.autoBunkerExtend || state.autoDeletePickpocketMail || (telegramConfig.enabled && (telegramConfig.notifyMessages || telegramConfig.notifyInboxScriptTest || telegramConfig.notifyStaffMailCheck)))
+    if ((state.autoOC || state.autoDTM || state.autoTravelAfterDTM || state.autoBunkerExtend || state.autoDeletePickpocketMail || (telegramConfig.enabled && (telegramConfig.notifyMessages || telegramConfig.notifyInboxScriptTest || telegramConfig.notifyStaffMailCheck || telegramConfig.notifyShot)))
         && tabManager.isMasterTab) {
       const lastMailCheck = parseInt(localStorage.getItem('tmnLastMailCheckTs') || '0', 10);
       const mailCheckNow = Date.now();
@@ -12135,7 +12355,7 @@ async function mainLoop() {
 
     // Show appropriate status based on tab status
     if (tabManager.isMasterTab) {
-      updateStatus("TMN TDS Auto v17.76 loaded - Master tab (single tab mode)");
+      updateStatus("TMN TDS Auto v17.77 loaded - Master tab (single tab mode)");
     } else {
       updateStatus("⏸ Secondary tab - close this tab or it will remain inactive");
     }

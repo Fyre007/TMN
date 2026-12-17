@@ -1,8 +1,8 @@
 // ==UserScript==
-// @name         TMN TDS Auto v17.77
+// @name         TMN TDS Auto v17.78
 // @namespace    http://tampermonkey.net/
-// @version      17.77
-// @description  v17.77 — New: You Just Got Shot 5x Telegram alert (shooter, bullets, health lost, current HP). Fix: duplicate Telegram alerts (bunker deposit etc.)
+// @version      17.78
+// @description  v17.78 — Fix: Traveling to Hot City / Cars Transported (and other click-then-reload) Telegram alerts lost; danger icon on You Just Got Shot
 // @author       You
 // @match        *://www.tmn2010.net/login.aspx*
 // @match        *://www.tmn2010.net/authenticated/*

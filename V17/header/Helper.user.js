@@ -1,8 +1,8 @@
 // ==UserScript==
-// @name         TMN TDS Auto v17.77
+// @name         TMN TDS Auto v17.78
 // @namespace    http://tampermonkey.net/
-// @version      17.77
-// @description  v17.77 — New: You Just Got Shot 5x Telegram alert (shooter, bullets, health lost, current HP). Fix: duplicate Telegram alerts (bunker deposit etc.)
+// @version      17.78
+// @description  v17.78 — Fix: Traveling to Hot City / Cars Transported (and other click-then-reload) Telegram alerts lost; danger icon on You Just Got Shot
 // @author       You
 // @match        *://www.tmn2010.net/login.aspx*
 // @match        *://www.tmn2010.net/authenticated/*
@@ -22,6 +22,21 @@
 // ==/UserScript==
 
 /*
+TMN TDS Auto v17.78 — changelog
+
+FIX IN v17.78 - "Traveling to Hot City" / "Cars Transported to Hot City" alerts stopped:
+- Both alerts were sent AFTER the click that starts a full page postback
+  (Travel private jet / Transport cars). The reload can cut the request off,
+  and since v17.77 a cut-off in-flight message is treated as delivered (to
+  stop duplicate alerts), so these were lost. New helper sendTelegramThen():
+  sends the alert, then performs the click once Telegram has accepted it (max
+  3s wait). State flags are updated right before the click, and
+  isPerformingAction stays true during the wait so mainLoop can't navigate
+  away in between. Same fix applied to the other send-after-click alerts found
+  in an audit: Scrapyard Purchase and OC Role Selected.
+- "You Just Got Shot" alert now has danger icons around the title while keeping
+  the gun icons: 🚨🚨 🔫 YOU JUST GOT SHOT! 🔫 🚨🚨
+
 TMN TDS Auto v17.77 — changelog
 
 MATCHER FIX (final v17.77) - You Got Shot alert never fired:
@@ -1738,7 +1753,7 @@ No changes intended to bypass site detection or restrictions; reliability/load c
         document.body.appendChild(loginOverlay);
       }
       console.log("[TMN AutoLogin]", message);
-      loginOverlay.textContent = `TMN TDS AutoLogin v17.77\n${message}`;
+      loginOverlay.textContent = `TMN TDS AutoLogin v17.78\n${message}`;
     }
 
     function clearTimers() {
@@ -2909,6 +2924,24 @@ if (currentPath.includes("/authenticated/")) {
     else flushTelegramOutbox();
   }
 
+  // v17.78 - send an alert, then run `action` (typically a button click that
+  // triggers a full page postback/reload) once Telegram has accepted it, or
+  // after maxWaitMs at the very latest. Clicking first and sending after is
+  // unreliable: the reload can cut the request off, and since v17.77 a
+  // cut-off in-flight message is treated as delivered (to stop duplicates),
+  // so it was simply lost - that is why the "Traveling to Hot City" and
+  // "Cars Transported" alerts stopped arriving.
+  function sendTelegramThen(message, action, maxWaitMs = 3000) {
+    let done = false;
+    const go = () => {
+      if (done) return;
+      done = true;
+      try { action(); } catch (e) { console.error('[Telegram] action after send failed:', e); }
+    };
+    sendTelegramMessage(message, go);
+    setTimeout(go, maxWaitMs);
+  }
+
   // Repeat a Telegram message N times with a small gap — used for high-urgency
   // staff/script-test inbox alerts so they aren't easy to miss.
   function sendRepeatedTelegramMessage(message, count = 5, delayMs = 1500, label = 'Repeated alert') {
@@ -3023,7 +3056,7 @@ if (currentPath.includes("/authenticated/")) {
     } catch (e) {}
     const excerpt = info.text ? `\n\n<pre>${escapeHtml(info.text.substring(0, 300))}</pre>` : '';
     const msg =
-      '🔫 <b>YOU GOT SHOT!</b>\n\n' +
+      '🚨🚨 🔫 <b>YOU JUST GOT SHOT!</b> 🔫 🚨🚨\n\n' +
       `Player: ${escapeHtml(state.playerName || 'Unknown')}\n` +
       `Shooter: <b>${escapeHtml(info.shooter || 'Unknown')}</b>${info.shooterFromSender ? ' (mail sender)' : ''}\n` +
       (info.bullets ? `Bullets: ${escapeHtml(info.bullets)}\n` : '') +
@@ -5938,14 +5971,16 @@ let logoutNotificationSent = false;
       if (btn && !btn.disabled) {
         console.log(`[TMN][AUTO-OC] Clicking role button: ${id}`);
         scheduleOCDTMAction('Selecting OC role item', () => {
-          btn.click();
-          localStorage.removeItem('tmnPendingOCHandle');
-          state.isPerformingAction = false;
-          updateStatus("✅ OC role selected — resuming automation");
-          sendTelegramMessage(
+          sendTelegramThen(
             '🕵️ <b>OC Role Selected!</b>\n\n' +
             `Player: ${state.playerName || 'Unknown'}\n` +
-            '✅ Automation resumed'
+            '✅ Automation resumed',
+            () => {
+              localStorage.removeItem('tmnPendingOCHandle');
+              state.isPerformingAction = false;
+              updateStatus("✅ OC role selected — resuming automation");
+              btn.click();
+            }
           );
         });
         return true;
@@ -8570,17 +8605,19 @@ let logoutNotificationSent = false;
     scheduleOCDTMAction(
       `⚙️ Buying 1000 FMJ from Scrapyard (${scrapBalance.toFixed(2)} scrap on hand)`,
       () => {
-        buyLink.click();
-        state.isPerformingAction = false;
-        state.currentAction = '';
-        GM_setValue('actionStartTime', 0);
-        saveState();
-        updateStatus(`✅ Bought 1000 FMJ from Scrapyard`);
-        sendTelegramMessage(
+        sendTelegramThen(
           '⚙️ <b>Scrapyard Purchase</b>\n\n' +
           `Player: ${state.playerName || 'Unknown'}\n` +
           `Bought: 1000 FMJ (${SCRAPYARD_FMJ_COST} scrap)\n` +
-          `Scrap remaining: ~${(scrapBalance - SCRAPYARD_FMJ_COST).toFixed(2)}`
+          `Scrap remaining: ~${(scrapBalance - SCRAPYARD_FMJ_COST).toFixed(2)}`,
+          () => {
+            state.isPerformingAction = false;
+            state.currentAction = '';
+            GM_setValue('actionStartTime', 0);
+            saveState();
+            updateStatus(`✅ Bought 1000 FMJ from Scrapyard`);
+            buyLink.click();
+          }
         );
       }
     );
@@ -8870,22 +8907,27 @@ let logoutNotificationSent = false;
       });
       select.value = targetId;
       select.dispatchEvent(new Event('change', { bubbles: true }));
-      transportBtn.click();
 
-      state.carsTransportedForThisTravelBack = true;
-      state.pendingCarTransport = false;
-      state.isPerformingAction = false;
-      state.currentAction = '';
-      state.lastCarTransport = Date.now();
-      GM_setValue('actionStartTime', 0);
-      saveState();
-      updateStatus(`✅ Transported ${carRows.length} car(s) to hot city (${hotCity})`);
-      sendTelegramMessage(
+      // v17.78 - alert first, click after it is out. isPerformingAction stays
+      // true until the click so mainLoop can't start the flight (navigating
+      // away) while we wait.
+      sendTelegramThen(
         '🚗 <b>Cars Transported to Hot City</b>\n\n' +
         `Player: ${state.playerName || 'Unknown'}\n` +
         `Destination: ${hotCity}\n` +
         `Cars: ${carRows.length}\n` +
-        'Flying back next.'
+        'Flying back next.',
+        () => {
+          state.carsTransportedForThisTravelBack = true;
+          state.pendingCarTransport = false;
+          state.isPerformingAction = false;
+          state.currentAction = '';
+          state.lastCarTransport = Date.now();
+          GM_setValue('actionStartTime', 0);
+          saveState();
+          updateStatus(`✅ Transported ${carRows.length} car(s) to hot city (${hotCity})`);
+          transportBtn.click();
+        }
       );
     });
   }
@@ -8962,21 +9004,24 @@ let logoutNotificationSent = false;
     console.log(`[TMN][TRAVEL-BACK] Traveling (private jet) to hot city: ${hotCityName}`);
     scheduleOCDTMAction(`🛫 Traveling to hot city via jet (${hotCityName})`, () => {
       hotCityRadio.checked = true;
-      travelPrivateBtn.click();
-      state.pendingTravelBack = false;
-      state.travelBackInProgress = false;
-      state.travelBackQueuedAt = 0;
-      state.isPerformingAction = false;
-      state.currentAction = '';
-      GM_setValue('actionStartTime', 0);
-      GM_setValue('travelBackStartedAt', 0);
-      saveState();
-      updateStatus(`✅ Traveling to hot city (${hotCityName}) via jet`);
-      sendTelegramMessage(
+      // v17.78 - alert first, click after it is out (see sendTelegramThen)
+      sendTelegramThen(
         '🛫 <b>Traveling to Hot City</b>\n\n' +
         `Player: ${state.playerName || 'Unknown'}\n` +
         `Destination: ${hotCityName}\n` +
-        'Private jet travel initiated (22 min after DTM completion)'
+        'Private jet travel initiated (22 min after DTM completion)',
+        () => {
+          state.pendingTravelBack = false;
+          state.travelBackInProgress = false;
+          state.travelBackQueuedAt = 0;
+          state.isPerformingAction = false;
+          state.currentAction = '';
+          GM_setValue('actionStartTime', 0);
+          GM_setValue('travelBackStartedAt', 0);
+          saveState();
+          updateStatus(`✅ Traveling to hot city (${hotCityName}) via jet`);
+          travelPrivateBtn.click();
+        }
       );
     });
   }
@@ -9652,7 +9697,7 @@ let logoutNotificationSent = false;
     wrapper.innerHTML = `
       <div class="card">
         <div class="card-header d-flex justify-content-between align-items-center" id="tmn-drag-handle" style="cursor: grab;">
-          <strong>TMN TDS Auto v17.77</strong>
+          <strong>TMN TDS Auto v17.78</strong>
           <div>
             <button id="tmn-lock-btn" class="btn btn-sm btn-outline-secondary me-1" title="Lock/Unlock position">ð</button>
             <button id="tmn-settings-btn" class="btn btn-sm btn-outline-secondary me-1" title="Settings">
@@ -12355,7 +12400,7 @@ async function mainLoop() {
 
     // Show appropriate status based on tab status
     if (tabManager.isMasterTab) {
-      updateStatus("TMN TDS Auto v17.77 loaded - Master tab (single tab mode)");
+      updateStatus("TMN TDS Auto v17.78 loaded - Master tab (single tab mode)");
     } else {
       updateStatus("⏸ Secondary tab - close this tab or it will remain inactive");
     }

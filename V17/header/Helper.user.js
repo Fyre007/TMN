@@ -1,8 +1,8 @@
 // ==UserScript==
-// @name         TMN TDS Auto v17.78
+// @name         TMN TDS Auto v17.79
 // @namespace    http://tampermonkey.net/
-// @version      17.78
-// @description  v17.78 — Fix: Traveling to Hot City / Cars Transported (and other click-then-reload) Telegram alerts lost; danger icon on You Just Got Shot
+// @version      17.79
+// @description  v17.79 — Fix: Auto-Add OC/DTM Classifieds not reactivating after being toggled off and on again
 // @author       You
 // @match        *://www.tmn2010.net/login.aspx*
 // @match        *://www.tmn2010.net/authenticated/*
@@ -22,6 +22,17 @@
 // ==/UserScript==
 
 /*
+TMN TDS Auto v17.79 — changelog
+
+FIX IN v17.79 - Auto-Add OC / DTM Classifieds didn't restart after being turned off and on:
+  - Toggling either checkbox now clears any stale "ocads in progress" pause
+    (and its 90s watchdog), which could be left set and wedge the feature.
+  - OC: edge/latch state is reset on every toggle, and on enable it re-arms
+    immediately if OC is already ready instead of waiting for the next tick.
+  - DTM: the add check in doOCAdsSubmit now treats an unset latch the same
+    as mainLoop does (falsy), so it can no longer navigate to the page and
+    never click.
+
 TMN TDS Auto v17.78 — changelog
 
 FIX IN v17.78 - "Traveling to Hot City" / "Cars Transported to Hot City" alerts stopped:
@@ -1753,7 +1764,7 @@ No changes intended to bypass site detection or restrictions; reliability/load c
         document.body.appendChild(loginOverlay);
       }
       console.log("[TMN AutoLogin]", message);
-      loginOverlay.textContent = `TMN TDS AutoLogin v17.78\n${message}`;
+      loginOverlay.textContent = `TMN TDS AutoLogin v17.79\n${message}`;
     }
 
     function clearTimers() {
@@ -8642,7 +8653,7 @@ let logoutNotificationSent = false;
     // due - OC takes priority even here (defense-in-depth, matching the
     // same priority mainLoop's own dtmAddDue computation already applies;
     // see there for the live ocReady/dtmReady comparison this depends on).
-    const dtmDue = !ocDue && state.autoAddDTM && state.dtmAddedThisCycle === false &&
+    const dtmDue = !ocDue && state.autoAddDTM && !state.dtmAddedThisCycle &&
       (() => {
         const dtmStatus = getDTMTimerStatus();
         const ocStatus = getOCTimerStatus();
@@ -9697,7 +9708,7 @@ let logoutNotificationSent = false;
     wrapper.innerHTML = `
       <div class="card">
         <div class="card-header d-flex justify-content-between align-items-center" id="tmn-drag-handle" style="cursor: grab;">
-          <strong>TMN TDS Auto v17.78</strong>
+          <strong>TMN TDS Auto v17.79</strong>
           <div>
             <button id="tmn-lock-btn" class="btn btn-sm btn-outline-secondary me-1" title="Lock/Unlock position">ð</button>
             <button id="tmn-settings-btn" class="btn btn-sm btn-outline-secondary me-1" title="Settings">
@@ -10675,15 +10686,24 @@ let logoutNotificationSent = false;
 
     shadowRoot.querySelector("#tmn-auto-add-oc").addEventListener('change', e => {
       state.autoAddOC = e.target.checked;
+      // v17.79 - always clear any stale "ocads in progress" pause and the
+      // OC edge/latch state on EVERY toggle (off as well as on), so a
+      // half-finished add from before can't leave the feature wedged.
+      state.ocAdsCheckInProgress = false;
+      GM_setValue('ocAdsCheckStartedAt', 0);
+      localStorage.removeItem('tmnOCReadyForAddState');
+      state.ocReadyForAddAt = 0;
+      state.ocAddedThisCycle = false;
       if (e.target.checked) {
         // v17.60 - Re-arm from scratch on enable, so a stale ready-state
         // captured while this was off doesn't cause an unexpectedly
         // immediate add the moment it's turned on. checkOCAutoAddTrigger()
         // will re-populate this properly the next time OC's edge-detection
         // sees a fresh ready transition.
-        localStorage.removeItem('tmnOCReadyForAddState');
-        state.ocReadyForAddAt = 0;
-        state.ocAddedThisCycle = false;
+        // v17.79 - re-arm immediately instead of waiting for the next
+        // 5s timer tick, in case OC is already ready right now.
+        saveState();
+        try { checkOCAutoAddTrigger(); } catch (err) { console.warn('[TMN][OCAdd] re-arm failed', err); }
       }
       saveState();
       updateStatus('📋 Auto-Add OC Classifieds ' + (state.autoAddOC ? 'Enabled' : 'Disabled'));
@@ -10698,6 +10718,9 @@ let logoutNotificationSent = false;
       // stale "already added" from a previous enable/disable cycle can't
       // block a genuinely new eligible window.
       state.dtmAddedThisCycle = false;
+      // v17.79 - also clear a stale ocads pause on every toggle.
+      state.ocAdsCheckInProgress = false;
+      GM_setValue('ocAdsCheckStartedAt', 0);
       saveState();
       updateStatus('📋 Auto-Add DTM Classifieds ' + (state.autoAddDTM ? 'Enabled' : 'Disabled'));
     });
@@ -12400,7 +12423,7 @@ async function mainLoop() {
 
     // Show appropriate status based on tab status
     if (tabManager.isMasterTab) {
-      updateStatus("TMN TDS Auto v17.78 loaded - Master tab (single tab mode)");
+      updateStatus("TMN TDS Auto v17.79 loaded - Master tab (single tab mode)");
     } else {
       updateStatus("⏸ Secondary tab - close this tab or it will remain inactive");
     }

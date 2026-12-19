@@ -1,8 +1,8 @@
 // ==UserScript==
-// @name         TMN TDS Auto v17.78
+// @name         TMN TDS Auto v17.79
 // @namespace    http://tampermonkey.net/
-// @version      17.78
-// @description  v17.78 — Fix: Traveling to Hot City / Cars Transported (and other click-then-reload) Telegram alerts lost; danger icon on You Just Got Shot
+// @version      17.79
+// @description  v17.79 — Fix: Auto-Add OC/DTM Classifieds not reactivating after being toggled off and on again
 // @author       You
 // @match        *://www.tmn2010.net/login.aspx*
 // @match        *://www.tmn2010.net/authenticated/*

@@ -1,8 +1,8 @@
 // ==UserScript==
-// @name         TMN TDS Auto v17.79
+// @name         TMN TDS Auto v17.80
 // @namespace    http://tampermonkey.net/
-// @version      17.79
-// @description  v17.79 — Fix: Auto-Add OC/DTM Classifieds not reactivating after being toggled off and on again
+// @version      17.80
+// @description  v17.80 — Faster mail polling: ~30s (was 60s), 20-25s while the You Got Shot alert is on, with jitter
 // @author       You
 // @match        *://www.tmn2010.net/login.aspx*
 // @match        *://www.tmn2010.net/authenticated/*
@@ -22,6 +22,29 @@
 // ==/UserScript==
 
 /*
+TMN TDS Auto v17.80 — changelog
+
+CHANGED IN v17.80:
+- Mail polling is faster, so inbox alerts (especially "You Got Shot") arrive
+  sooner. The fixed 60-second interval (MAIL_CHECK_INTERVAL_MS) is replaced by
+  a per-cycle delay:
+    * normal:  25-35 seconds (about 30 on average)
+    * while the "You Got Shot" alert is on (Telegram enabled + notifyShot):
+      20-25 seconds
+  The random part is drawn fresh each cycle (stored in tmnMailCheckDelayMs when
+  the check is stamped) so the inbox requests don't arrive on a perfectly
+  regular beat. It never goes below 20 seconds. The stored delay is clamped to
+  the current mode's maximum, so turning the shot alert on takes effect within
+  one short cycle.
+- Unchanged: being on the mailbox page still scans every tick, and the unread-
+  mail indicator (checkForNewMessages) still forces an immediate scan on the next
+  tick. Cost: roughly 1 extra inbox request a minute in normal mode, about 2
+  extra a minute with the shot alert on.
+- Reminder: if the game tab is minimized or fully covered, Chrome can slow its
+  timers to about once a minute, which no interval setting can beat.
+
+--- v17.79 changelog below ---
+
 TMN TDS Auto v17.79 — changelog
 
 FIX IN v17.79 - Auto-Add OC / DTM Classifieds didn't restart after being turned off and on:
@@ -1764,7 +1787,7 @@ No changes intended to bypass site detection or restrictions; reliability/load c
         document.body.appendChild(loginOverlay);
       }
       console.log("[TMN AutoLogin]", message);
-      loginOverlay.textContent = `TMN TDS AutoLogin v17.79\n${message}`;
+      loginOverlay.textContent = `TMN TDS AutoLogin v17.80\n${message}`;
     }
 
     function clearTimers() {
@@ -4794,7 +4817,25 @@ let logoutNotificationSent = false;
   const LS_PENDING_OC_URL          = "tmnPendingOCAcceptURL";
 
   // Single unified watcher - no more separate OC/DTM/background watchers racing
-  const MAIL_CHECK_INTERVAL_MS     = 60000;            // Check every 60 seconds
+  // v17.80 - mail poll timing. Was a fixed 60s. Now:
+  //   normal:                      25-35s (about 30s on average)
+  //   while the "You Got Shot" alert is on (Telegram on + notifyShot):  20-25s
+  // The random part is drawn fresh for every cycle so the inbox requests aren't a
+  // perfectly regular rhythm. Never goes below 20s. Unread-mail detection
+  // (checkForNewMessages) and being on the mailbox page still trigger a scan at once.
+  const MAIL_CHECK_BASE_MS        = 25000;
+  const MAIL_CHECK_BASE_JITTER_MS = 10000;
+  const MAIL_CHECK_SHOT_MS        = 20000;
+  const MAIL_CHECK_SHOT_JITTER_MS = 5000;
+  function mailCheckWindow() {
+    return (telegramConfig.enabled && telegramConfig.notifyShot)
+      ? { min: MAIL_CHECK_SHOT_MS, max: MAIL_CHECK_SHOT_MS + MAIL_CHECK_SHOT_JITTER_MS }
+      : { min: MAIL_CHECK_BASE_MS, max: MAIL_CHECK_BASE_MS + MAIL_CHECK_BASE_JITTER_MS };
+  }
+  function drawMailCheckDelayMs() {
+    const w = mailCheckWindow();
+    return w.min + Math.floor(Math.random() * (w.max - w.min + 1));
+  }
   const GM_GET_TIMEOUT_MS          = 20000;            // Prevent hung background requests from stalling automation
   const INVITE_STALE_MS            = 15 * 60 * 1000;   // Ignore OC/DTM invites older than 15 minutes
   const SCRIPT_TEST_MAIL_STALE_MS  = 5 * 60 * 1000;    // Ignore stale Script test inbox alerts
@@ -9708,7 +9749,7 @@ let logoutNotificationSent = false;
     wrapper.innerHTML = `
       <div class="card">
         <div class="card-header d-flex justify-content-between align-items-center" id="tmn-drag-handle" style="cursor: grab;">
-          <strong>TMN TDS Auto v17.79</strong>
+          <strong>TMN TDS Auto v17.80</strong>
           <div>
             <button id="tmn-lock-btn" class="btn btn-sm btn-outline-secondary me-1" title="Lock/Unlock position">ð</button>
             <button id="tmn-settings-btn" class="btn btn-sm btn-outline-secondary me-1" title="Settings">
@@ -11848,9 +11889,16 @@ async function mainLoop() {
       const lastMailCheck = parseInt(localStorage.getItem('tmnLastMailCheckTs') || '0', 10);
       const mailCheckNow = Date.now();
       const onMailboxPage = getCurrentPage() === 'mailbox';
+      // v17.80 - this cycle's delay was drawn (with jitter) when the previous check was
+      // stamped. Clamp it to the current mode's maximum so switching the shot alert on
+      // takes effect within one short cycle instead of waiting out a longer old delay.
+      let mailCheckDelay = parseInt(localStorage.getItem('tmnMailCheckDelayMs') || '0', 10);
+      if (!(mailCheckDelay > 0)) mailCheckDelay = drawMailCheckDelayMs();
+      mailCheckDelay = Math.min(mailCheckDelay, mailCheckWindow().max);
       // Check immediately if on mailbox page, otherwise respect the interval
-      if (onMailboxPage || (mailCheckNow - lastMailCheck > MAIL_CHECK_INTERVAL_MS)) {
+      if (onMailboxPage || (mailCheckNow - lastMailCheck > mailCheckDelay)) {
         localStorage.setItem('tmnLastMailCheckTs', String(mailCheckNow));
+        localStorage.setItem('tmnMailCheckDelayMs', String(drawMailCheckDelayMs()));
         try {
           await unifiedMailCheck();
         } catch (e) {
@@ -12423,7 +12471,7 @@ async function mainLoop() {
 
     // Show appropriate status based on tab status
     if (tabManager.isMasterTab) {
-      updateStatus("TMN TDS Auto v17.79 loaded - Master tab (single tab mode)");
+      updateStatus("TMN TDS Auto v17.80 loaded - Master tab (single tab mode)");
     } else {
       updateStatus("⏸ Secondary tab - close this tab or it will remain inactive");
     }

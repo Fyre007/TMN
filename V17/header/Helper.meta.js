@@ -1,8 +1,8 @@
 // ==UserScript==
-// @name         TMN TDS Auto v17.79
+// @name         TMN TDS Auto v17.80
 // @namespace    http://tampermonkey.net/
-// @version      17.79
-// @description  v17.79 — Fix: Auto-Add OC/DTM Classifieds not reactivating after being toggled off and on again
+// @version      17.80
+// @description  v17.80 — Faster mail polling: ~30s (was 60s), 20-25s while the You Got Shot alert is on, with jitter
 // @author       You
 // @match        *://www.tmn2010.net/login.aspx*
 // @match        *://www.tmn2010.net/authenticated/*
